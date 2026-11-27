@@ -338,8 +338,29 @@ function FlowAnim.new(window, toggleInst, toggleScale)
 		Window = window,
 		Toggle = toggleInst,
 		Scale = toggleScale,
-		Playing = false,
+		Playing = false, -- chi mang tinh thong tin: dang co animation chay (KHONG chan an/hien nua)
+		Locked = false,  -- chi dung cho intro: khoa an/hien trong luc intro chay
+		_tok = 0,        -- token: moi lan Hide/Show moi se vo hieu hoa animation cu
+		_tw = {},        -- cac tween cua Hide/Show dang chay
+		_full = true,    -- true = Main dang o size/pos tu nhien (chua bi thu nho ve toggle)
 	}, FlowAnim)
+end
+
+-- Huy animation Hide/Show dang chay (tween dung tai cho, callback cu bi bo qua)
+function FlowAnim:_Cancel()
+	self._tok = self._tok + 1
+	for _, t in ipairs(self._tw) do
+		pcall(function() t:Cancel() end)
+	end
+	table.clear(self._tw)
+	return self._tok
+end
+
+function FlowAnim:_Play(inst, info, props)
+	local t = TweenService:Create(inst, info, props)
+	table.insert(self._tw, t)
+	t:Play()
+	return t
 end
 
 function FlowAnim:_TogglePos()
@@ -378,13 +399,20 @@ function FlowAnim:_Ripple()
 end
 
 function FlowAnim:Hide(onDone)
-	if self.Playing then return end
-	self.Playing = true
-
 	local W = self.Window
 	local main = W.Main
+	if not main.Parent then return end
+
+	-- nhan lien tuc van duoc: huy animation dang chay, bat dau ngay tu trang thai hien tai
+	local tok = self:_Cancel()
+	self.Playing = true
+
 	local gui = GetGui()
-	W._hideSize, W._hidePos = main.Size, main.Position
+	-- chi luu size/pos goc khi Main dang o trang thai tu nhien (khong luu gia tri giua chung animation)
+	if self._full then
+		W._hideSize, W._hidePos = main.Size, main.Position
+		self._full = false
+	end
 
 	local ms = main.AbsoluteSize
 	local mp = main.AbsolutePosition - gui.AbsolutePosition
@@ -400,22 +428,23 @@ function FlowAnim:Hide(onDone)
 	end
 
 	task.delay(0.12, function()
+		if tok ~= self._tok then return end -- da co lan an/hien moi de len
 		if Library.Unloaded or not main.Parent then
 			self.Playing = false
 			if onDone then onDone() end
 			return
 		end
 		local info = TweenInfo.new(dur, Enum.EasingStyle.Back, Enum.EasingDirection.In)
-		local t = TweenService:Create(main, info, {
+		local t = self:_Play(main, info, {
 			Size = UDim2.fromOffset(d / sc, d / sc),
 			Position = UDim2.fromOffset(tc.X, tc.Y),
 		})
-		TweenService:Create(W._corner, info, { CornerRadius = UDim.new(0, d / 2 / sc) }):Play()
-		TweenService:Create(main, TweenInfo.new(dur * 0.85, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+		self:_Play(W._corner, info, { CornerRadius = UDim.new(0, d / 2 / sc) })
+		self:_Play(main, TweenInfo.new(dur * 0.85, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
 			GroupTransparency = 1,
-		}):Play()
-		t:Play()
+		})
 		t.Completed:Connect(function()
+			if tok ~= self._tok then return end -- bi huy / bi de len
 			-- [VA 2] UI da bi Unload trong luc animation chay
 			if Library.Unloaded then
 				self.Playing = false
@@ -427,9 +456,11 @@ function FlowAnim:Hide(onDone)
 				main.Position = W._hidePos
 				W._corner.CornerRadius = UDim.new(0, 8)
 			end
+			self._full = true
 			self:_Ripple()
 			self:_Pulse(1.28)
 			task.delay(0.2, function()
+				if tok ~= self._tok then return end
 				self.Playing = false
 				if onDone then onDone() end
 			end)
@@ -438,26 +469,38 @@ function FlowAnim:Hide(onDone)
 end
 
 function FlowAnim:Show(onDone)
-	if self.Playing then return end
-	self.Playing = true
-
 	local W = self.Window
 	local main = W.Main
+	if not main.Parent then return end
+
+	-- nhan lien tuc van duoc: huy animation dang chay, bat dau ngay tu trang thai hien tai
+	local tok = self:_Cancel()
+	self.Playing = true
+
 	local gui = GetGui()
 	local tc, ts = self:_TogglePos()
 	local d = math.min(ts.X, ts.Y)
 	local sc = W._uiScale and W._uiScale.Scale or 1
+
+	-- Main dang o trang thai tu nhien thi lay size/pos hien tai lam goc
+	if self._full then
+		W._hideSize, W._hidePos = main.Size, main.Position
+	end
 	local size = W._hideSize or main.Size
 	local pos = W._hidePos or main.Position
 	local ga = gui.AbsoluteSize
 	local center = Vector2.new(pos.X.Scale * ga.X + pos.X.Offset, pos.Y.Scale * ga.Y + pos.Y.Offset)
 	local dur = Library.FlowDuration + 0.2
 
-	main.Size = UDim2.fromOffset(d / sc, d / sc)
-	main.Position = UDim2.fromOffset(tc.X, tc.Y)
-	main.GroupTransparency = 1
-	W._corner.CornerRadius = UDim.new(0, d / 2 / sc)
-	main.Visible = true
+	-- chi dua ve dang "giot nuoc" khi UI dang an hoan toan; neu dang giua chung Hide thi bung tiep tu cho do
+	if not main.Visible then
+		main.Size = UDim2.fromOffset(d / sc, d / sc)
+		main.Position = UDim2.fromOffset(tc.X, tc.Y)
+		main.GroupTransparency = 1
+		W._corner.CornerRadius = UDim.new(0, d / 2 / sc)
+		main.Visible = true
+	end
+	self._full = false
 
 	self:_Pulse(1.22)
 	self:_Ripple()
@@ -471,18 +514,20 @@ function FlowAnim:Show(onDone)
 	end
 
 	task.delay(0.1, function()
+		if tok ~= self._tok then return end -- da co lan an/hien moi de len
 		if Library.Unloaded or not main.Parent then
 			self.Playing = false
 			return
 		end
 		local info = TweenInfo.new(dur, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
-		local t = TweenService:Create(main, info, { Size = size, Position = pos })
-		TweenService:Create(W._corner, info, { CornerRadius = UDim.new(0, 8) }):Play()
-		TweenService:Create(main, TweenInfo.new(dur * 0.6, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		local t = self:_Play(main, info, { Size = size, Position = pos })
+		self:_Play(W._corner, info, { CornerRadius = UDim.new(0, 8) })
+		self:_Play(main, TweenInfo.new(dur * 0.6, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
 			GroupTransparency = 0,
-		}):Play()
-		t:Play()
+		})
 		t.Completed:Connect(function()
+			if tok ~= self._tok then return end -- bi huy / bi de len
+			self._full = true
 			self.Playing = false
 			if onDone then onDone() end
 		end)
@@ -2354,8 +2399,8 @@ function Library:CreateWindow(cfg)
 	Window._flow = flow
 
 	function Window:SetVisible(v)
-		-- [VA 1] bo qua neu animation dang chay, tranh lech trang thai Minimized
-		if flow.Playing or Library._exiting then return end
+		-- chi chan luc intro / dang thoat; Hide/Show dang chay thi van cho nhan de len
+		if flow.Locked or Library._exiting then return end
 		self.Minimized = not v
 		if v then
 			UpdateToggle(true)
@@ -2398,6 +2443,7 @@ function Library:CreateWindow(cfg)
 
 			-- khoa thao tac + dung cac animation dang chay
 			if self._maxTween then self._maxTween:Cancel() end
+			if self._flow then self._flow:_Cancel() end
 			if self._shrinkConn then
 				self._shrinkConn:Disconnect()
 				self._shrinkConn = nil
@@ -2731,7 +2777,7 @@ function Library:CreateWindow(cfg)
 		Window.Minimized = true
 		Main.Visible = false
 		toggle.Visible = false
-		flow.Playing = true -- khoa Minimize/SetVisible trong luc intro chay
+		flow.Locked = true -- khoa Minimize/SetVisible trong luc intro chay
 	end
 
 	function Window:PlayIntro()
@@ -2744,7 +2790,7 @@ function Library:CreateWindow(cfg)
 			end
 
 			RunService.Heartbeat:Wait() -- doi layout tinh xong
-			if Dead() then flow.Playing = false return end
+			if Dead() then flow.Locked = false return end
 
 			local ga = gui.AbsoluteSize
 			-- tam UI (Main co AnchorPoint 0.5, 0.5)
@@ -2777,10 +2823,10 @@ function Library:CreateWindow(cfg)
 			task.delay(0.6, function() SafeDestroy(ring) end)
 
 			task.wait(0.4)
-			if Dead() then SafeDestroy(ring) flow.Playing = false return end
+			if Dead() then SafeDestroy(ring) flow.Locked = false return end
 			TweenS(toggleScale, 0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { Scale = 1 })
 			task.wait(0.15)
-			if Dead() then flow.Playing = false return end
+			if Dead() then flow.Locked = false return end
 
 			-- PHA 2: bay tu tam UI ra pos cua toggle (kem giot nuoc theo sau)
 			local T = 0.65
@@ -2797,17 +2843,17 @@ function Library:CreateWindow(cfg)
 				end
 			end)
 			task.wait(T + 0.05)
-			if Dead() then flow.Playing = false return end
+			if Dead() then flow.Locked = false return end
 
 			-- ha canh: tra lai AnchorPoint / Position goc de keo-tha van chay nhu cu
 			toggle.AnchorPoint = homeAnchor
 			toggle.Position = homePos
 			pcall(function() toggle.Interactable = true end)
 			RunService.Heartbeat:Wait() -- cho AbsolutePosition cap nhat roi moi ripple
-			if Dead() then flow.Playing = false return end
+			if Dead() then flow.Locked = false return end
 			flow:_Pulse(1.2)
 			flow:_Ripple()
-			flow.Playing = false
+			flow.Locked = false
 		end)
 	end
 
