@@ -11,6 +11,8 @@ local Library = {
 	FontId = "rbxassetid://12187365364",
 	NoiseId = "rbxassetid://9968344227",
 	FlowDuration = 0.4,
+	GlassDistance = 0.001, -- khoang cach tam kinh toi camera (blur that)
+	TierId = 3, AnimOff = false, AnimScale = 1, FX = true, BlurOn = true,
 }
 
 local Connections = {}
@@ -146,8 +148,8 @@ local Theme = {
 	Element = Color3.fromRGB(120, 120, 120),
 	ElementBorder = Color3.fromRGB(35, 35, 35),
 	InElementBorder = Color3.fromRGB(90, 90, 90),
-	ToggleOff = Color3.fromRGB(255, 255, 255),
-	ToggleOn = Color3.fromRGB(96, 205, 255),
+	ToggleOff = Color3.fromRGB(175, 175, 175),
+	ToggleOn = Color3.fromRGB(0, 0, 0),
 	ToggleStroke = Color3.fromRGB(167, 167, 167),
 	SliderRail = Color3.fromRGB(120, 120, 120),
 	Input = Color3.fromRGB(160, 160, 160),
@@ -155,6 +157,8 @@ local Theme = {
 	InputIndicator = Color3.fromRGB(150, 150, 150),
 	DropdownHolder = Color3.fromRGB(45, 45, 45),
 	DropdownBorder = Color3.fromRGB(35, 35, 35),
+	ToggleOnLiquid = Color3.fromRGB(52, 199, 89),   -- bat = xanh
+	ToggleOffLiquid = Color3.fromRGB(228, 228, 234), -- tat = trang
 }
 
 ----------------------------------------------------------------------
@@ -194,41 +198,54 @@ local function Stroke(color, thickness, transparency)
 	})
 end
 
-Library.GraphicsLevel = 10
-Library.PerformanceMode = false
-local function ReadGraphicsLevel()
-	local ok, level = pcall(function()
-		local settings = UserSettings():GetService("UserGameSettings")
-		local saved = settings.SavedQualityLevel
-		if saved == Enum.SavedQualitySetting.Automatic then
-			local actual = settings.QualityLevel
-			return tonumber(tostring(actual):match("(%d+)")) or 10
+-- Tween "thong minh" theo cap do hoa:
+--   AnimOff (do hoa thap nhat) = gan thang gia tri, KHONG co hoat anh nao
+--   AnimScale = he so thoi gian cua moi hoat anh theo cap do hoa
+local function FakeTween(inst, props)
+	local o = { PlaybackState = Enum.PlaybackState.Completed }
+	function o:Play()
+		for k, v in pairs(props) do
+			pcall(function() inst[k] = v end)
 		end
-		return tonumber(tostring(saved):match("QualityLevel(%d+)")) or 10
-	end)
-	return ok and math.clamp(level, 1, 10) or 10
+	end
+	function o:Cancel() end
+	function o:Pause() end
+	o.Completed = {
+		Connect = function(_, fn)
+			task.defer(fn, Enum.PlaybackState.Completed)
+			return { Disconnect = function() end, Connected = false }
+		end,
+		Wait = function() return Enum.PlaybackState.Completed end,
+	}
+	return o
+end
+
+local function NewTween(inst, info, props)
+	if Library.AnimOff then return FakeTween(inst, props) end
+	local sc = Library.AnimScale or 1
+	if sc ~= 1 then
+		info = TweenInfo.new(info.Time * sc, info.EasingStyle, info.EasingDirection, info.RepeatCount, info.Reverses, info.DelayTime * sc)
+	end
+	return TweenService:Create(inst, info, props)
 end
 
 local function Tween(inst, t, props)
-	if Library.PerformanceMode then
-		for k, v in pairs(props) do pcall(function() inst[k] = v end) end
-		local dummy = { PlaybackState = Enum.PlaybackState.Completed, Completed = { Connect = function(_, fn) task.defer(fn) end }, Cancel = function() end }
-		return dummy
-	end
-	local tw = TweenService:Create(inst, TweenInfo.new(t, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), props)
+	local tw = NewTween(inst, TweenInfo.new(t, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), props)
 	tw:Play()
 	return tw
 end
 
+-- Tween voi style tuy chon (dung cho hieu ung "nay / dan hoi" kieu kinh long)
 local function TweenS(inst, t, style, dir, props)
-	if Library.PerformanceMode then
-		for k, v in pairs(props) do pcall(function() inst[k] = v end) end
-		local dummy = { PlaybackState = Enum.PlaybackState.Completed, Completed = { Connect = function(_, fn) task.defer(fn) end }, Cancel = function() end }
-		return dummy
-	end
-	local tw = TweenService:Create(inst, TweenInfo.new(t, style, dir), props)
+	local tw = NewTween(inst, TweenInfo.new(t, style, dir), props)
 	tw:Play()
 	return tw
+end
+
+-- delay cho hoat anh: tat animation thi chay ngay
+local function Delay(t, fn)
+	if Library.AnimOff then return task.defer(fn) end
+	return task.delay(t * (Library.AnimScale or 1), fn)
 end
 
 local function NewLabel(parent, text, size, weight, color, transparency, extra)
@@ -318,6 +335,373 @@ local function GetGui()
 end
 
 ----------------------------------------------------------------------
+-- Do hoa: tu doc setting do hoa cua nguoi choi -> chinh liquid glass + animation
+--   Level 1 (thap nhat) : TAT HAN liquid glass + moi hoat anh
+--   Level 2-3 (Low)     : kinh mo don gian (khong blur that), hoat anh nhanh / gon
+--   Level 4-6 (Medium)  : blur that + hoat anh day du
+--   Level 7-10 (High)   : blur that + do bong kinh + hieu ung day du
+-- Library.QualityOverride = 1..10 de ep cap do hoa (nil = tu dong theo setting)
+----------------------------------------------------------------------
+Library.QualityOverride = nil
+Library.Level = 10
+Library.GlassParams = {
+	[1] = { name = "Low", bgT = 0.40, noiseT = 0.94, rimT = 0.55, sheenT = 0.93, dof = 0, anim = 0.6 },
+	[2] = { name = "Medium", bgT = 0.52, noiseT = 0.92, rimT = 0.35, sheenT = 0.89, dof = 0.8, anim = 0.85 },
+	[3] = { name = "High", bgT = 0.58, noiseT = 0.90, rimT = 0.20, sheenT = 0.85, dof = 1, anim = 1 },
+}
+Library._Appliers = {}
+
+local function ReadGraphicsLevel()
+	if type(Library.QualityOverride) == "number" then
+		return math.clamp(math.floor(Library.QualityOverride), 1, 10)
+	end
+	local lvl
+	pcall(function()
+		local saved = UserSettings():GetService("UserGameSettings").SavedQualityLevel
+		if saved and saved.Value > 0 then lvl = saved.Value end
+	end)
+	if not lvl then
+		pcall(function()
+			local q = settings().Rendering.QualityLevel
+			if q and q.Value > 0 then lvl = math.clamp(math.ceil(q.Value / 2.1), 1, 10) end
+		end)
+	end
+	return lvl or 5
+end
+
+local function TierOf(lv)
+	if lv <= 1 then return 0 end
+	if lv <= 3 then return 1 end
+	if lv <= 6 then return 2 end
+	return 3
+end
+
+function Library:_ApplyTier()
+	local t = TierOf(self.Level)
+	self.TierId = t
+	self.AnimOff = (t == 0)
+	self.BlurOn = (t >= 2)
+	self.FX = (t >= 2)
+	self.AnimScale = (t >= 1) and self.GlassParams[t].anim or 1
+	for _, fn in ipairs(self._Appliers) do pcall(fn) end
+	if self._GlassRefresh then pcall(self._GlassRefresh) end
+end
+
+function Library:_CheckQuality()
+	local lv = ReadGraphicsLevel()
+	if lv ~= self.Level or not self._tierReady then
+		self.Level = lv
+		self._tierReady = true
+		self:_ApplyTier()
+	end
+end
+
+function Library:GetGraphics()
+	return self.Level, (self.TierId == 0 and "Off") or self.GlassParams[self.TierId].name
+end
+
+function Library:SetQualityOverride(n)
+	self.QualityOverride = n
+	self:_CheckQuality()
+end
+
+local function NotifyColor()
+	if Library.TierId == 0 then return Color3.fromRGB(45, 45, 45) end
+	return Color3.fromRGB(34, 34, 40)
+end
+local function NotifyTransp()
+	if Library.TierId == 0 then return 0.25 end
+	return math.clamp(Library.GlassParams[Library.TierId].bgT - 0.12, 0.25, 0.8)
+end
+
+-- Blur that sau kinh: tam kinh (Part Glass) dat sat camera + DepthOfField (cung cach Fluent Acrylic).
+-- Chi chay khi do hoa >= Medium.
+local Glass = { List = {}, Running = false, DofOn = false }
+local DOFSaved = {}
+
+local function SetDOF(on)
+	if on == Glass.DofOn then return end
+	Glass.DofOn = on
+	pcall(function()
+		local Lighting = game:GetService("Lighting")
+		if on then
+			DOFSaved = {}
+			local function reg(o)
+				if o:IsA("DepthOfFieldEffect") and o ~= Glass.DOF then
+					DOFSaved[o] = o.Enabled
+					o.Enabled = false
+				end
+			end
+			for _, c in ipairs(Lighting:GetChildren()) do reg(c) end
+			local cam = workspace.CurrentCamera
+			if cam then
+				for _, c in ipairs(cam:GetChildren()) do reg(c) end
+			end
+			if not Glass.DOF or not Glass.DOF.Parent then
+				local e = Instance.new("DepthOfFieldEffect")
+				e.Name = "TopiGlassDOF"
+				e.FarIntensity = 0
+				e.InFocusRadius = 0.1
+				e.NearIntensity = (Library.GlassParams[Library.TierId] or Library.GlassParams[3]).dof
+				e.Parent = Lighting
+				Glass.DOF = e
+			end
+			Glass.DOF.Enabled = true
+		else
+			SafeDestroy(Glass.DOF)
+			Glass.DOF = nil
+			for o, en in pairs(DOFSaved) do
+				pcall(function() o.Enabled = en end)
+			end
+			DOFSaved = {}
+		end
+	end)
+end
+
+local function GlassPartNew(kind)
+	local p = Instance.new("Part")
+	p.Name = "TopiGlass"
+	-- SmoothPlastic cho Part nen (khong phai "lens") de khong con ve sang choi/phan chieu tren nen mo.
+	p.Material = (kind == "lens") and Enum.Material.Glass or Enum.Material.SmoothPlastic
+	p.Size = Vector3.new(1, 1, 0)
+	p.Anchored = true
+	p.CanCollide = false
+	p.Locked = true
+	p.CastShadow = false
+	pcall(function()
+		p.CanTouch = false
+		p.CanQuery = false
+	end)
+	local m = Instance.new("SpecialMesh")
+	m.Offset = Vector3.new(0, 0, -0.000001)
+	if kind == "lens" then
+		-- thau kinh loi (elipsoid det): khuc xa / bop meo vat the 3D phia sau
+		-- Transparency = 1 de khong con hien vien trang/sang o rim cua Part Glass (theo yeu cau).
+		p.Color = Color3.new(1, 1, 1)
+		p.Transparency = 1
+		m.MeshType = Enum.MeshType.Sphere
+	else
+		p.Color = Color3.new(0, 0, 0)
+		p.Transparency = 0.98
+		m.MeshType = Enum.MeshType.Brick
+	end
+	m.Parent = p
+	return { Part = p, Mesh = m, Kind = kind }
+end
+
+local function GlassShown(g)
+	local p = g
+	while p and not p:IsA("LayerCollector") do
+		if p:IsA("GuiObject") and not p.Visible then return false end
+		p = p.Parent
+	end
+	return p ~= nil and (not p:IsA("ScreenGui") or p.Enabled)
+end
+
+local function GlassPlace(pe, cam, x, y, w, h)
+	local cf = cam.CFrame
+	local look = cf.LookVector
+	local D = Library.GlassDistance
+	local function pt(px, py)
+		local r = cam:ViewportPointToRay(px, py)
+		local d = r.Direction
+		return r.Origin + d * (D / d:Dot(look))
+	end
+	local tl, tr, bl, br = pt(x, y), pt(x + w, y), pt(x, y + h), pt(x + w, y + h)
+	local width, height = (tr - tl).Magnitude, (bl - tl).Magnitude
+	pe.Part.CFrame = CFrame.fromMatrix((tl + br) / 2, cf.XVector, cf.YVector, cf.ZVector)
+	local z = 0
+	if pe.Kind == "lens" then
+		-- do day thau kinh ~ nua canh ngan (Part.Size.Z toi thieu 0.001)
+		z = math.min(width, height) * 0.5 / 0.001
+	end
+	pe.Mesh.Scale = Vector3.new(width, height, z)
+end
+
+local function GlassStep()
+	local cam = workspace.CurrentCamera
+	if not cam then return end
+	if not Glass.Folder or Glass.Folder.Parent ~= cam then
+		SafeDestroy(Glass.Folder)
+		Glass.Folder = Instance.new("Folder")
+		Glass.Folder.Name = "TopiGlassFolder"
+		Glass.Folder.Parent = cam
+		for _, it in ipairs(Glass.List) do it.Pool = {} end
+	end
+	local any = false
+	for idx = #Glass.List, 1, -1 do
+		local it = Glass.List[idx]
+		local g = it.Gui
+		if not g.Parent then
+			-- GUI da bi huy: don dep
+			for _, pe in ipairs(it.Pool) do SafeDestroy(pe.Part) end
+			table.remove(Glass.List, idx)
+		else
+			local rects = {}
+			if GlassShown(g) and (not it.Alpha or it.Alpha() > 0.35) and (not it.On or it.On()) then
+				local ap, as = g.AbsolutePosition, g.AbsoluteSize
+				if as.X > 2 and as.Y > 2 then
+					if it.Rects then
+						rects = it.Rects(ap, as) or {}
+					else
+						local r = it.Radius and it.Radius() or 0
+						r = math.min(r, as.X / 2, as.Y / 2)
+						if r >= 3 then
+							-- hinh chu thap: bo 4 goc de blur khong lo ra ngoai goc bo tron
+							if as.Y - 2 * r > 0.5 then rects[#rects + 1] = { ap.X, ap.Y + r, as.X, as.Y - 2 * r } end
+							if as.X - 2 * r > 0.5 then rects[#rects + 1] = { ap.X + r, ap.Y, as.X - 2 * r, as.Y } end
+						else
+							rects[1] = { ap.X, ap.Y, as.X, as.Y }
+						end
+					end
+				end
+			end
+			for i = 1, math.max(#rects, #it.Pool) do
+				local rc, pe = rects[i], it.Pool[i]
+				if rc and rc[3] > 0.5 and rc[4] > 0.5 then
+					if not pe then
+						pe = GlassPartNew(it.Kind)
+						it.Pool[i] = pe
+					end
+					if pe.Part.Parent ~= Glass.Folder then pe.Part.Parent = Glass.Folder end
+					GlassPlace(pe, cam, rc[1], rc[2], rc[3], rc[4])
+					any = true
+				elseif pe and pe.Part.Parent then
+					pe.Part.Parent = nil
+				end
+			end
+		end
+	end
+	SetDOF(any)
+end
+
+local function GlassClearParts()
+	for _, it in ipairs(Glass.List) do
+		for _, pe in ipairs(it.Pool) do SafeDestroy(pe.Part) end
+		it.Pool = {}
+	end
+	SafeDestroy(Glass.Folder)
+	Glass.Folder = nil
+end
+
+function Glass.Refresh()
+	local want = Library.BlurOn and #Glass.List > 0 and not Library.Unloaded
+	if want and not Glass.Running then
+		Glass.Running = true
+		Glass.Conn = RunService.RenderStepped:Connect(function() pcall(GlassStep) end)
+	elseif not want and Glass.Running then
+		Glass.Running = false
+		if Glass.Conn then Glass.Conn:Disconnect() end
+		Glass.Conn = nil
+		GlassClearParts()
+		SetDOF(false)
+	end
+	local p = Library.GlassParams[Library.TierId]
+	if Glass.DOF and p then Glass.DOF.NearIntensity = p.dof end
+end
+Library._GlassRefresh = Glass.Refresh
+
+-- opts.Radius (function -> pixel, da nhan UIScale), opts.Alpha (function -> 0..1)
+function Library:_GlassRegister(gui, opts)
+	-- Da tat han Part 3D lam nen mo phia sau (theo yeu cau) vi no bi lech so voi GUI 2D
+	-- va gay vet sang/hinh chu nhat trang ma. Khong tao Part, khong them vao Glass.List.
+	return {}
+end
+
+function Library:_GlassUnregister(it)
+	for i, x in ipairs(Glass.List) do
+		if x == it then
+			table.remove(Glass.List, i)
+			break
+		end
+	end
+	for _, pe in ipairs(it.Pool) do SafeDestroy(pe.Part) end
+	it.Pool = {}
+	Glass.Refresh()
+end
+
+Library._GlassDestroy = function()
+	GlassClearParts()
+	Glass.List = {}
+	Glass.Refresh()
+	SetDOF(false)
+end
+
+local GuiService = game:GetService("GuiService")
+
+-- Toa do con tro trong khong gian ScreenGui (IgnoreGuiInset = true)
+local function PointerGui(i)
+	local inset = GuiService:GetGuiInset()
+	return Vector2.new(i.Position.X + inset.X, i.Position.Y + inset.Y)
+end
+
+local function IsPress(i)
+	return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch
+end
+
+-- Thau kinh "song": vat the 3D phia sau UI bi bop meo (Part Glass dang elipsoid) khi dang tuong tac.
+-- opts.On (function -> bool) bat/tat, opts.Rects (function(ap, as) -> list {x,y,w,h}) neu khong muon dung ca khung.
+function Library:_LensRegister(gui, opts)
+	opts = opts or {}
+	local it = { Gui = gui, Kind = "lens", Radius = opts.Radius, Alpha = opts.Alpha, On = opts.On, Rects = opts.Rects, Pool = {} }
+	table.insert(Glass.List, it)
+	Glass.Refresh()
+	return it
+end
+
+local LENS_COLORS = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 140, 220)),
+	ColorSequenceKeypoint.new(0.3, Color3.new(1, 1, 1)),
+	ColorSequenceKeypoint.new(0.55, Color3.fromRGB(130, 255, 190)),
+	ColorSequenceKeypoint.new(0.8, Color3.new(1, 1, 1)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 140, 220)),
+})
+
+-- Hieu ung "cham vao kinh": vien sang co sac cau vong (tim/xanh) + loi sang giua. ctl:Set(0..1)
+-- Do hoa thap nhat: khong lam gi.
+local function LensFX(frame, corner)
+	corner = corner or UDim.new(1, 0)
+	-- Da bo LensGlow (khoi nen trang phat sang giua khi tuong tac). Chi giu LensFringe: vien cau vong.
+	local fringe = Create("Frame", {
+		Name = "LensFringe", Parent = frame, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.new(1, -3, 1, -3), BackgroundTransparency = 1, BorderSizePixel = 0,
+	}, { Create("UICorner", { CornerRadius = corner }) })
+	local st = Create("UIStroke", { Parent = fringe, Color = Color3.new(1, 1, 1), Thickness = 1, Transparency = 1 })
+	Create("UIGradient", { Parent = st, Color = LENS_COLORS, Rotation = 30 })
+	local ctl = {}
+	function ctl:Set(a, instant)
+		if Library.TierId == 0 then a = 0 end
+		local p2 = { Transparency = 1 - 0.85 * a, Thickness = 1 + a }
+		if instant then
+			st.Transparency, st.Thickness = p2.Transparency, p2.Thickness
+		else
+			Tween(st, 0.25, p2)
+		end
+	end
+	return ctl
+end
+
+-- tu theo doi setting do hoa (doi trong luc dang chay cung duoc)
+pcall(function()
+	Connect(UserSettings():GetService("UserGameSettings"):GetPropertyChangedSignal("SavedQualityLevel"), function()
+		Library:_CheckQuality()
+	end)
+end)
+pcall(function()
+	Connect(settings().Rendering:GetPropertyChangedSignal("QualityLevel"), function()
+		Library:_CheckQuality()
+	end)
+end)
+task.spawn(function()
+	while not Library.Unloaded do
+		task.wait(1)
+		if Library.Unloaded then break end
+		Library:_CheckQuality()
+	end
+end)
+Library:_CheckQuality()
+
+----------------------------------------------------------------------
 -- Flow animation (UI <-> nut toggle, kieu giot nuoc hut vao / nha ra)
 ----------------------------------------------------------------------
 local FlowAnim = {}
@@ -325,6 +709,7 @@ FlowAnim.__index = FlowAnim
 
 -- Giot nuoc nho bay giua UI va toggle
 local function Droplet(from, to, delay, dur, size, onArrive, fadeOut)
+	if not Library.FX then return end
 	task.delay(delay, function()
 		if Library.Unloaded then return end
 		local gui = GetGui()
@@ -381,7 +766,7 @@ function FlowAnim:_Cancel()
 end
 
 function FlowAnim:_Play(inst, info, props)
-	local t = TweenService:Create(inst, info, props)
+	local t = NewTween(inst, info, props)
 	table.insert(self._tw, t)
 	t:Play()
 	return t
@@ -397,6 +782,7 @@ end
 
 -- Toggle phong len roi nay lai (giot nuoc nhap vao)
 function FlowAnim:_Pulse(amount)
+	if Library.AnimOff then return end
 	local s = self.Scale
 	if not s or not s.Parent then return end
 	TweenS(s, 0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { Scale = amount })
@@ -409,6 +795,7 @@ end
 
 -- Vong song lan ra tu toggle
 function FlowAnim:_Ripple()
+	if not Library.FX then return end
 	-- [VA 2] khong tao GUI moi sau khi Unload
 	if Library.Unloaded then return end
 	local gui = GetGui()
@@ -423,19 +810,24 @@ function FlowAnim:_Ripple()
 end
 
 function FlowAnim:Hide(onDone)
+	if Library.AnimOff then
+		local W = self.Window
+		local main = W.Main
+		if not main.Parent then return end
+		self:_Cancel()
+		if not self._full and W._hideSize then
+			main.Size, main.Position = W._hideSize, W._hidePos
+			W._corner.CornerRadius = UDim.new(0, 8)
+		end
+		main.Visible = false
+		self._full = true
+		self.Playing = false
+		if onDone then task.defer(onDone) end
+		return
+	end
 	local W = self.Window
 	local main = W.Main
 	if not main.Parent then return end
-	if Library.PerformanceMode then
-		self:_Cancel()
-		self.Playing, self._full = false, true
-		main.Visible = false
-		main.Size, main.Position = W._hideSize or main.Size, W._hidePos or main.Position
-		main.GroupTransparency = 0
-		W._corner.CornerRadius = UDim.new(0, 8)
-		if onDone then onDone() end
-		return
-	end
 
 	-- nhan lien tuc van duoc: huy animation dang chay, bat dau ngay tu trang thai hien tai
 	local tok = self:_Cancel()
@@ -503,19 +895,25 @@ function FlowAnim:Hide(onDone)
 end
 
 function FlowAnim:Show(onDone)
+	if Library.AnimOff then
+		local W = self.Window
+		local main = W.Main
+		if not main.Parent then return end
+		self:_Cancel()
+		if not self._full and W._hideSize then
+			main.Size, main.Position = W._hideSize, W._hidePos
+		end
+		W._corner.CornerRadius = UDim.new(0, 8)
+		main.GroupTransparency = 0
+		main.Visible = true
+		self._full = true
+		self.Playing = false
+		if onDone then task.defer(onDone) end
+		return
+	end
 	local W = self.Window
 	local main = W.Main
 	if not main.Parent then return end
-	if Library.PerformanceMode then
-		self:_Cancel()
-		self.Playing, self._full = false, true
-		main.Size, main.Position = W._hideSize or main.Size, W._hidePos or main.Position
-		main.GroupTransparency = 0
-		W._corner.CornerRadius = UDim.new(0, 8)
-		main.Visible = true
-		if onDone then onDone() end
-		return
-	end
 
 	-- nhan lien tuc van duoc: huy animation dang chay, bat dau ngay tu trang thai hien tai
 	local tok = self:_Cancel()
@@ -674,6 +1072,94 @@ local function HitOverlay(el, onClick, onDown, onUp, onLeave)
 	return hit
 end
 
+-- NUT KIEU "BUTTON" dung chung (Dropdown / Keybind / SliderDropdown): vien thuoc kinh, giu = phong to + thau kinh
+-- (sac cau vong), nha = bung ve + tia sang. Tra ve box, stroke cua box, va ctl { Down, Up(fire) } de noi them su kien ngoai.
+local function LiquidBox(parent, W, H, text, rightPad, onClick)
+	local white = Color3.new(1, 1, 1)
+	local box = Create("TextButton", {
+		Parent = parent, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(1, -((rightPad or 12) + W / 2), 0.5, 0),
+		Size = UDim2.fromOffset(W, H), BackgroundColor3 = white, BackgroundTransparency = 0.86,
+		Text = text or "", TextSize = 12, FontFace = GetFont(Enum.FontWeight.Medium),
+		TextColor3 = Theme.Text, AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 5,
+	}, { Round(), Stroke(white, 1, 0.75) })
+	local bstroke = box:FindFirstChildOfClass("UIStroke")
+	local bscale = Create("UIScale", { Parent = box, Scale = 1 })
+	local flash = Create("Frame", {
+		Parent = box, Size = UDim2.fromScale(1, 1), BackgroundColor3 = white, BackgroundTransparency = 1,
+		BorderSizePixel = 0, ZIndex = 6,
+	}, { Round() })
+	local BFX = LensFX(box, UDim.new(1, 0))
+
+	local held = false
+	Library:_LensRegister(box, { On = function() return held end })
+	local ctl = {}
+	function ctl.Down()
+		held = true
+		if Library.AnimOff then
+			box.BackgroundTransparency = 0.7
+			return
+		end
+		TweenS(bscale, 0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 1.16 })
+		Tween(box, 0.2, { BackgroundTransparency = 0.66 })
+		Tween(bstroke, 0.2, { Transparency = 0.5 })
+		BFX:Set(1)
+	end
+	function ctl.Up(fire)
+		if not held then return end
+		held = false
+		if Library.AnimOff then
+			box.BackgroundTransparency = 0.86
+			return
+		end
+		TweenS(bscale, 0.5, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 1 })
+		Tween(box, 0.3, { BackgroundTransparency = 0.86 })
+		Tween(bstroke, 0.3, { Transparency = 0.75 })
+		BFX:Set(0)
+		if fire then
+			flash.BackgroundTransparency = 0.55
+			Tween(flash, 0.45, { BackgroundTransparency = 1 })
+		end
+	end
+	Connect(box.MouseButton1Down, ctl.Down)
+	Connect(box.MouseLeave, function() ctl.Up(false) end)
+	Connect(box.MouseButton1Click, function()
+		ctl.Up(true)
+		if onClick then onClick() end
+	end)
+	-- tha chuot / tay ra ngoai: khong chay, chi tra nut ve
+	Connect(UIS.InputEnded, function(i)
+		if not held or not IsPress(i) then return end
+		task.delay(0.08, function() ctl.Up(false) end)
+	end)
+	return box, bstroke, ctl
+end
+
+-- Khoa cuon cua trang (ScrollingFrame cha) trong luc keo slider, de truot tay len/xuong khong keo ca UI
+local function LockScroll(inst)
+	local sf = inst:FindFirstAncestorOfClass("ScrollingFrame")
+	if sf then sf.ScrollingEnabled = false end
+	return sf
+end
+local function UnlockScroll(sf)
+	if sf and sf.Parent then sf.ScrollingEnabled = true end
+end
+
+-- Mui ten (2 net) dung chung, xoay 180 do khi mo
+local function Chevron(parent, pos, anchor)
+	local chev = Create("Frame", {
+		Parent = parent, AnchorPoint = anchor or Vector2.new(0.5, 0.5), Position = pos or UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(10, 10), BackgroundTransparency = 1, ZIndex = 7,
+	})
+	for _, c in ipairs({ { -2.1, 45 }, { 2.1, -45 } }) do
+		Create("Frame", {
+			Parent = chev, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, c[1], 0.5, 1),
+			Size = UDim2.fromOffset(6, 1), Rotation = c[2], BackgroundColor3 = Theme.Text, BackgroundTransparency = 0.2,
+			BorderSizePixel = 0, ZIndex = 7,
+		})
+	end
+	return chev
+end
+
 ----------------------------------------------------------------------
 -- Elements mixin
 ----------------------------------------------------------------------
@@ -690,109 +1176,200 @@ function Elements:AddParagraph(cfg)
 	return P
 end
 
--- BUTTON: vong vien "kinh" hien ra khi nhan giu, xung vong lan ra khi click
+-- BUTTON (liquid): chi o "nut" ben phai moi bam duoc (bam cho khac tren hang khong chay).
+-- Giu = nut phong to thanh thau kinh (vien sac cau vong, bop meo vat the phia sau), nha = bung ve + tia sang.
 function Elements:AddButton(cfg)
 	local el = Element(self.Container, cfg.Title, cfg.Description, 104, cfg.Icon)
-	local button = Create("TextButton", {
-		Parent = el, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0),
-		Size = UDim2.fromOffset(88, 27), BackgroundColor3 = Theme.Accent, BackgroundTransparency = 0.82,
-		Text = cfg.ButtonText or "Run", TextColor3 = Theme.Text, TextSize = 12, FontFace = GetFont(),
-		AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 11,
-	}, { Corner(7), Stroke(Theme.Accent, 1, 0.45) })
-	local scale = Create("UIScale", { Parent = button, Scale = 1 })
-	Connect(button.MouseEnter, function() Tween(button, 0.12, { BackgroundTransparency = 0.68 }) end)
-	Connect(button.MouseLeave, function() Tween(button, 0.16, { BackgroundTransparency = 0.82 }) end)
-	Connect(button.MouseButton1Down, function()
-		if not Library.PerformanceMode then
-			TweenS(scale, 0.12, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 0.94 })
-			Tween(button, 0.1, { BackgroundTransparency = 0.52 })
+	local BW, BH = 88, 28
+	local white = Color3.new(1, 1, 1)
+	local box = Create("TextButton", {
+		Parent = el, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(1, -(12 + BW / 2), 0.5, 0),
+		Size = UDim2.fromOffset(BW, BH), BackgroundColor3 = white, BackgroundTransparency = 0.86,
+		Text = cfg.ButtonText or "Click", TextSize = 12, FontFace = GetFont(Enum.FontWeight.Medium),
+		TextColor3 = Theme.Text, AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 5,
+	}, { Round(), Stroke(white, 1, 0.75) })
+	local bstroke = box:FindFirstChildOfClass("UIStroke")
+	local bscale = Create("UIScale", { Parent = box, Scale = 1 })
+	local flash = Create("Frame", {
+		Parent = box, Size = UDim2.fromScale(1, 1), BackgroundColor3 = white, BackgroundTransparency = 1,
+		BorderSizePixel = 0, ZIndex = 6,
+	}, { Round() })
+	local BFX = LensFX(box, UDim.new(1, 0))
+
+	local held = false
+	Library:_LensRegister(box, { On = function() return held end })
+	local function Down()
+		held = true
+		if Library.AnimOff then
+			box.BackgroundTransparency = 0.7
+			return
 		end
+		TweenS(bscale, 0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 1.16 })
+		Tween(box, 0.2, { BackgroundTransparency = 0.66 })
+		Tween(bstroke, 0.2, { Transparency = 0.5 })
+		BFX:Set(1)
+	end
+	local function Up(fire)
+		if not held then return end
+		held = false
+		if Library.AnimOff then
+			box.BackgroundTransparency = 0.86
+			return
+		end
+		TweenS(bscale, 0.5, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 1 })
+		Tween(box, 0.3, { BackgroundTransparency = 0.86 })
+		Tween(bstroke, 0.3, { Transparency = 0.75 })
+		BFX:Set(0)
+		if fire then
+			flash.BackgroundTransparency = 0.55
+			Tween(flash, 0.45, { BackgroundTransparency = 1 })
+		end
+	end
+	Connect(box.MouseButton1Down, Down)
+	Connect(box.MouseLeave, function() Up(false) end)
+	Connect(box.MouseButton1Click, function()
+		Up(true)
+		if cfg.Callback then task.spawn(cfg.Callback) end
 	end)
-	Connect(button.MouseButton1Up, function()
-		TweenS(scale, 0.2, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 1 })
-		Tween(button, 0.14, { BackgroundTransparency = 0.68 })
+	-- tha chuot / tay ra ngoai nut: khong chay, chi tra nut ve
+	Connect(UIS.InputEnded, function(i)
+		if not held or not IsPress(i) then return end
+		task.delay(0.08, function() Up(false) end)
 	end)
-	Connect(button.MouseButton1Click, function() if cfg.Callback then task.spawn(cfg.Callback) end end)
-	return { Button = button }
+	local B = {}
+	function B:SetText(v) box.Text = tostring(v) end
+	return B
 end
 
+-- TOGGLE (liquid): chi bam DUNG cong tac moi chay. Co the BAM (gat) hoac GIU + KEO nut sang ben kia.
+-- Giu = nut phong to thanh thau kinh (sac cau vong, bop meo vat phia sau); mau doi theo vi tri nut
+-- (bat = xanh, tat = trang). Do hoa thap nhat: doi tuc thi, khong hoat anh.
 function Elements:AddToggle(idx, cfg)
 	local T = NewOption("Toggle", cfg)
 	T.Value = false
-	local el = Element(self.Container, cfg.Title, cfg.Description, 56, cfg.Icon)
+	local el = Element(self.Container, cfg.Title, cfg.Description, 64, cfg.Icon)
+	local TW, TH = 46, 28   -- cong tac
+	local KN = 24           -- nut luc nghi
+	local LW, LH = 40, 30   -- nut luc phong to (kinh)
+	local PAD = 2
+	local white, black = Color3.new(1, 1, 1), Color3.new(0, 0, 0)
+	local CMIN, CMAX = PAD + KN / 2, TW - PAD - KN / 2 -- tam nut o ben trai / ben phai
+	local function Center(on) return on and CMAX or CMIN end
+	local function ColorAt(p) return Theme.ToggleOffLiquid:Lerp(Theme.ToggleOnLiquid, p) end
+
 	local track = Create("Frame", {
 		Parent = el, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0),
-		Size = UDim2.fromOffset(40, 20), BackgroundColor3 = Theme.Accent, BackgroundTransparency = 1, BorderSizePixel = 0,
-	}, { Round() })
-	local stroke = Stroke(Theme.ToggleStroke, 1, 0)
-	stroke.Parent = track
+		Size = UDim2.fromOffset(TW, TH), BackgroundColor3 = Theme.ToggleOffLiquid, BorderSizePixel = 0,
+	}, { Round(), Stroke(white, 1, 0.8) })
 	local knob = Create("Frame", {
-		Parent = track, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 4, 0.5, 0),
-		Size = UDim2.fromOffset(12, 12), BackgroundColor3 = Theme.ToggleOff, BorderSizePixel = 0,
+		Parent = track, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, CMIN, 0.5, 0),
+		Size = UDim2.fromOffset(KN, KN), BackgroundColor3 = white, BorderSizePixel = 0, ZIndex = 3,
 	}, { Round() })
+	local knobStroke = Stroke(black, 1, 0.85)
+	knobStroke.Parent = knob
+	local KFX = LensFX(knob, UDim.new(1, 0))
 
-	local function Visual(instant)
-		local on = T.Value
-		local x = on and 24 or 4
-		local col = on and Theme.ToggleOn or Theme.ToggleOff
-		if Library.PerformanceMode then
-			track.BackgroundTransparency = on and 0 or 1
-			stroke.Color = on and Theme.Accent or Theme.ToggleStroke
-			knob.Position = UDim2.new(0, x, 0.5, 0)
-			knob.Size = UDim2.fromOffset(12, 12)
-			knob.BackgroundColor3 = col
-			return
+	local lensOn = false
+	Library:_LensRegister(knob, { On = function() return lensOn end })
+
+	local function Colors(instant)
+		local col = T.Value and Theme.ToggleOnLiquid or Theme.ToggleOffLiquid
+		if instant then track.BackgroundColor3 = col else Tween(track, 0.3, { BackgroundColor3 = col }) end
+	end
+	-- nut ve dang dac, dung vi tri (co the dang tu "kinh" truot sang)
+	local function Settle(instant)
+		lensOn = false
+		local pos = UDim2.new(0, Center(T.Value), 0.5, 0)
+		if instant or Library.AnimOff then
+			knob.Position, knob.Size, knob.BackgroundTransparency = pos, UDim2.fromOffset(KN, KN), 0
+			knobStroke.Color, knobStroke.Transparency, knobStroke.Thickness = black, 0.85, 1
+		else
+			TweenS(knob, 0.42, Enum.EasingStyle.Back, Enum.EasingDirection.Out, {
+				Position = pos, Size = UDim2.fromOffset(KN, KN), BackgroundTransparency = 0,
+			})
+			Tween(knobStroke, 0.25, { Color = black, Transparency = 0.85, Thickness = 1 })
 		end
-		if instant then
-			track.BackgroundTransparency = on and 0 or 1
-			stroke.Color = on and Theme.Accent or Theme.ToggleStroke
-			knob.Position = UDim2.new(0, x, 0.5, 0)
-			knob.Size = UDim2.fromOffset(12, 12)
-			knob.BackgroundColor3 = col
-			return
-		end
-		Tween(track, 0.2, { BackgroundTransparency = on and 0 or 1 })
-		Tween(stroke, 0.2, { Color = on and Theme.Accent or Theme.ToggleStroke })
-		-- keo dai khi truot, sau do co lai (dan hoi)
-		TweenS(knob, 0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { Size = UDim2.fromOffset(17, 14) })
-		TweenS(knob, 0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out, {
-			Position = UDim2.new(0, x, 0.5, 0), BackgroundColor3 = col,
+		KFX:Set(0, instant)
+	end
+	local function GrowLens()
+		if Library.AnimOff or lensOn then return end
+		lensOn = true
+		TweenS(knob, 0.28, Enum.EasingStyle.Back, Enum.EasingDirection.Out, {
+			Size = UDim2.fromOffset(LW, LH), BackgroundTransparency = 0.5,
 		})
-		task.delay(0.12, function()
-			if knob.Parent then
-				TweenS(knob, 0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Size = UDim2.fromOffset(12, 12) })
-			end
-		end)
+		Tween(knobStroke, 0.2, { Color = white, Transparency = 0.6, Thickness = 1 })
+		KFX:Set(1)
 	end
 
 	function T:SetValue(v, force)
 		v = v and true or false
 		if v == self.Value and not force then return end
 		self.Value = v
-		Visual(force == true and not T._ready)
+		local instant = (force == true and not T._ready)
+		Colors(instant)
+		Settle(instant)
 		Fire(self, v)
 	end
 
-	local function Rest()
-		TweenS(knob, 0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out, {
-			Size = UDim2.fromOffset(12, 12), Position = UDim2.new(0, T.Value and 24 or 4, 0.5, 0),
-		})
-	end
-
-	local toggleHit = Create("TextButton", {
-		Parent = track, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "",
-		AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 12,
+	-- chi cong tac moi nhan duoc (rong hon mot chut cho de bam tren dien thoai)
+	local hit = Create("TextButton", {
+		Parent = track, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.new(1, 14, 1, 14), BackgroundTransparency = 1, Text = "", AutoButtonColor = false,
+		BorderSizePixel = 0, ZIndex = 10,
 	})
-	Connect(toggleHit.MouseButton1Click, function() T:SetValue(not T.Value) end)
-	Connect(toggleHit.MouseButton1Down, function()
-		if not Library.PerformanceMode then
-			TweenS(knob, 0.16, Enum.EasingStyle.Back, Enum.EasingDirection.Out, {
-				Size = UDim2.fromOffset(18, 14), Position = UDim2.new(0, T.Value and 18 or 4, 0.5, 0),
-			})
+	local pressed, dragging, pending, downX, downAt = false, false, false, 0, 0
+	local function Prog()
+		local sc = Library._uiScale or 1
+		local cx = (knob.AbsolutePosition.X + knob.AbsoluteSize.X / 2 - track.AbsolutePosition.X) / sc
+		return math.clamp((cx - CMIN) / (CMAX - CMIN), 0, 1)
+	end
+	Connect(hit.InputBegan, function(i)
+		if not IsPress(i) or pending then return end
+		pressed, dragging, downX, downAt = true, false, i.Position.X, os.clock()
+		GrowLens()
+	end)
+	-- giu + keo: nut kinh chay theo ngon tay, mau doi theo vi tri
+	Connect(UIS.InputChanged, function(i)
+		if not pressed then return end
+		if i.UserInputType ~= Enum.UserInputType.MouseMovement and i.UserInputType ~= Enum.UserInputType.Touch then return end
+		if not dragging and math.abs(i.Position.X - downX) > 3 then dragging = true end
+		if dragging and not Library.AnimOff then
+			local sc = Library._uiScale or 1
+			local cx = math.clamp((i.Position.X - track.AbsolutePosition.X) / sc, CMIN, CMAX)
+			knob.Position = UDim2.new(0, cx, 0.5, 0)
+			track.BackgroundColor3 = ColorAt((cx - CMIN) / (CMAX - CMIN))
 		end
 	end)
-	Connect(toggleHit.MouseButton1Up, Rest)
-	Connect(toggleHit.MouseLeave, Rest)
+	-- tha (o dau cung duoc): keo qua nua cong tac -> doi, bam nhanh -> gat
+	Connect(UIS.InputEnded, function(i)
+		if not pressed or not IsPress(i) then return end
+		pressed = false
+		local wasDrag = dragging and not Library.AnimOff
+		dragging = false
+		local newV
+		if wasDrag then newV = Prog() > 0.5 else newV = not T.Value end
+		if newV == T.Value then
+			Colors(false)
+			Settle(false)
+			return
+		end
+		if Library.AnimOff or wasDrag then
+			T:SetValue(newV)
+			return
+		end
+		-- bam nhanh: giu thau kinh phong to xong moi gat
+		GrowLens()
+		local remain = 0.14 * (Library.AnimScale or 1) - (os.clock() - downAt)
+		if remain > 0.01 then
+			pending = true
+			task.delay(remain, function()
+				pending = false
+				T:SetValue(newV)
+			end)
+		else
+			T:SetValue(newV)
+		end
+	end)
 
 	local saved = ConfigValue(idx)
 	if type(saved) ~= "boolean" then saved = cfg.Default or false end
@@ -803,42 +1380,49 @@ function Elements:AddToggle(idx, cfg)
 	return T
 end
 
--- SLIDER: nut to len + vong sang khi keo, thanh fill chay muot
+-- SLIDER (liquid): thanh mong, nut keo dang vien thuoc; giu/keo = nut phong to thanh thau kinh (sac cau vong,
+-- bop meo vat phia sau). O so ben phai bam vao de go gia tri.
 function Elements:AddSlider(idx, cfg)
 	local S = NewOption("Slider", cfg)
 	S.Min, S.Max, S.Rounding = cfg.Min or 0, cfg.Max or 100, cfg.Rounding or 0
 	S.Value = S.Min
 	local suffix = cfg.Suffix or ""
 	local el, _, _, holder = Element(self.Container, cfg.Title, cfg.Description, 0, cfg.Icon)
+	local white, black = Color3.new(1, 1, 1), Color3.new(0, 0, 0)
+	local KW, KH = 22, 16      -- nut luc nghi
+	local LW, LH = 38, 28      -- nut luc phong to (kinh)
 
 	local row = Create("Frame", {
-		Parent = holder, LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1,
+		Parent = holder, LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1,
 	})
 	local editing = false
-	-- O so: bam vao de nhap gia tri tuy chon
+	-- O so: vien thuoc kinh, bam vao de nhap gia tri tuy chon
 	local valLbl = Create("TextBox", {
 		Parent = row, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0),
-		Size = UDim2.new(0, 52, 0, 22), BackgroundColor3 = Theme.Input, BackgroundTransparency = 1,
-		BorderSizePixel = 0, Text = "", ClearTextOnFocus = false, TextSize = 12, FontFace = GetFont(),
-		TextColor3 = Theme.Text, TextTransparency = 0.2, TextXAlignment = Enum.TextXAlignment.Center,
-		ClipsDescendants = true,
-	}, { Corner(5), Stroke(Theme.Accent, 1, 1) })
+		Size = UDim2.fromOffset(60, 24), BackgroundColor3 = white, BackgroundTransparency = 0.9,
+		BorderSizePixel = 0, Text = "", ClearTextOnFocus = false, TextSize = 12, FontFace = GetFont(Enum.FontWeight.Medium),
+		TextColor3 = Theme.Text, TextXAlignment = Enum.TextXAlignment.Center, ClipsDescendants = true,
+	}, { Round(), Stroke(white, 1, 0.8) })
 	local valStroke = valLbl:FindFirstChildOfClass("UIStroke")
 	local rail = Create("Frame", {
-		Parent = row, Size = UDim2.new(1, -58, 1, 0), BackgroundTransparency = 1,
+		Parent = row, Size = UDim2.new(1, -68, 1, 0), BackgroundTransparency = 1,
 	})
+	-- thanh: hai dau la tam nut o hai dau
 	local line = Create("Frame", {
 		Parent = rail, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.new(1, -10, 0, 2), BackgroundColor3 = Theme.SliderRail, BorderSizePixel = 0,
+		Size = UDim2.new(1, -KW, 0, 6), BackgroundColor3 = white, BackgroundTransparency = 0.82, BorderSizePixel = 0,
 	}, { Round() })
 	local fill = Create("Frame", {
 		Parent = line, Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = Theme.Accent, BorderSizePixel = 0,
 	}, { Round() })
 	local dot = Create("Frame", {
-		Parent = rail, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 5, 0.5, 0),
-		Size = UDim2.fromOffset(10, 10), BackgroundColor3 = Theme.Accent, BorderSizePixel = 0,
-	}, { Round(), Stroke(Theme.Accent, 4, 1) })
+		Parent = line, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 0, 0.5, 0),
+		Size = UDim2.fromOffset(KW, KH), BackgroundColor3 = white, BorderSizePixel = 0, ZIndex = 3,
+	}, { Round(), Stroke(black, 1, 0.85) })
 	local dotStroke = dot:FindFirstChildOfClass("UIStroke")
+	local DFX = LensFX(dot, UDim.new(1, 0))
+	local lensOn = false
+	Library:_LensRegister(dot, { On = function() return lensOn end })
 
 	local function Rnd(n)
 		local m = 10 ^ S.Rounding
@@ -850,7 +1434,7 @@ function Elements:AddSlider(idx, cfg)
 		self.Value = v
 		local frac = (S.Max == S.Min) and 0 or (v - S.Min) / (S.Max - S.Min)
 		if not editing then valLbl.Text = tostring(v) .. suffix end
-		local dp = UDim2.new(frac, 5 - 10 * frac, 0.5, 0)
+		local dp = UDim2.new(frac, 0, 0.5, 0)
 		local fs = UDim2.new(frac, 0, 1, 0)
 		if smooth then
 			TweenS(dot, 0.08, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { Position = dp })
@@ -866,17 +1450,17 @@ function Elements:AddSlider(idx, cfg)
 		local valHover = false
 		Connect(valLbl.MouseEnter, function()
 			valHover = true
-			if not editing then Tween(valLbl, 0.15, { BackgroundTransparency = 0.9 }) end
+			if not editing then Tween(valLbl, 0.15, { BackgroundTransparency = 0.84 }) end
 		end)
 		Connect(valLbl.MouseLeave, function()
 			valHover = false
-			if not editing then Tween(valLbl, 0.15, { BackgroundTransparency = 1 }) end
+			if not editing then Tween(valLbl, 0.15, { BackgroundTransparency = 0.9 }) end
 		end)
 		Connect(valLbl.Focused, function()
 			editing = true
 			valLbl.Text = "" -- xoa so cu, nguoi choi go so moi luon
-			Tween(valLbl, 0.15, { BackgroundTransparency = 0.5, BackgroundColor3 = Theme.InputFocused, TextTransparency = 0 })
-			TweenS(valStroke, 0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { Transparency = 0.2 })
+			Tween(valLbl, 0.15, { BackgroundTransparency = 0.78 })
+			Tween(valStroke, 0.2, { Transparency = 0.3, Thickness = 1.5 })
 		end)
 		Connect(valLbl.FocusLost, function()
 			editing = false
@@ -885,8 +1469,8 @@ function Elements:AddSlider(idx, cfg)
 				S:SetValue(n, false, true)
 			end
 			valLbl.Text = tostring(S.Value) .. suffix
-			Tween(valLbl, 0.15, { BackgroundTransparency = valHover and 0.9 or 1, BackgroundColor3 = Theme.Input, TextTransparency = 0.2 })
-			TweenS(valStroke, 0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { Transparency = 1 })
+			Tween(valLbl, 0.15, { BackgroundTransparency = valHover and 0.84 or 0.9 })
+			Tween(valStroke, 0.2, { Transparency = 0.8, Thickness = 1 })
 		end)
 		Connect(valLbl:GetPropertyChangedSignal("Text"), function()
 			if not editing then return end
@@ -896,48 +1480,75 @@ function Elements:AddSlider(idx, cfg)
 	end
 
 	local dragging, hovering = false, false
+	local dragInput, grabOff, lockedSF = nil, 0, nil
 	local function Grow(on)
 		if on then
-			TweenS(dot, 0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Size = UDim2.fromOffset(16, 16) })
-			TweenS(dotStroke, 0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { Transparency = 0.65 })
+			lensOn = true
+			TweenS(dot, 0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out, {
+				Size = UDim2.fromOffset(LW, LH), BackgroundTransparency = 0.5,
+			})
+			Tween(dotStroke, 0.2, { Color = white, Transparency = 0.6 })
+			DFX:Set(1)
 		else
-			local s = hovering and 12 or 10
-			TweenS(dot, 0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Size = UDim2.fromOffset(s, s) })
-			TweenS(dotStroke, 0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { Transparency = 1 })
+			lensOn = false
+			local w, h = KW, KH
+			if hovering then w, h = KW + 3, KH + 2 end
+			TweenS(dot, 0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out, {
+				Size = UDim2.fromOffset(w, h), BackgroundTransparency = 0,
+			})
+			Tween(dotStroke, 0.25, { Color = black, Transparency = 0.85 })
+			DFX:Set(0)
 		end
 	end
 	local function FromX(x)
-		local w = rail.AbsoluteSize.X - 10
+		local w = line.AbsoluteSize.X
 		if w <= 0 then return end
-		local frac = math.clamp((x - rail.AbsolutePosition.X - 5) / w, 0, 1)
+		local frac = math.clamp((x + grabOff - line.AbsolutePosition.X) / w, 0, 1)
 		S:SetValue(S.Min + (S.Max - S.Min) * frac, false, true)
 	end
-	Connect(rail.MouseEnter, function()
+	local function EndDrag()
+		if not dragging then return end
+		dragging, dragInput = false, nil
+		UnlockScroll(lockedSF)
+		lockedSF = nil
+		Grow(false)
+	end
+	-- CHI NUT KEO moi bat dau keo duoc (bam vao thanh khong nhay nut toi do). Vung bam rong hon nut mot chut.
+	local dotHit = Create("TextButton", {
+		Parent = dot, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.new(1, 16, 1, 22), BackgroundTransparency = 1, Text = "", AutoButtonColor = false,
+		BorderSizePixel = 0, ZIndex = 10,
+	})
+	Connect(dotHit.MouseEnter, function()
 		hovering = true
 		if not dragging then Grow(false) end
 	end)
-	Connect(rail.MouseLeave, function()
+	Connect(dotHit.MouseLeave, function()
 		hovering = false
 		if not dragging then Grow(false) end
 	end)
-	Connect(rail.InputBegan, function(i)
-		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-			dragging = true
-			Grow(true)
-			FromX(i.Position.X)
-		end
+	Connect(dotHit.InputBegan, function(i)
+		if not IsPress(i) or dragging then return end
+		dragging, dragInput = true, i
+		-- giu nguyen do lech giua ngon tay va tam nut: khong bi giat khi bat dau keo
+		grabOff = (dot.AbsolutePosition.X + dot.AbsoluteSize.X / 2) - i.Position.X
+		lockedSF = LockScroll(el) -- truot tay len/xuong de nhin so: khong keo trang
+		Grow(true)
 	end)
+	-- chi theo DUNG ngon tay (hoac chuot) da bat dau keo; ngon tay khac cham vao khong anh huong
 	Connect(UIS.InputChanged, function(i)
-		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
-			FromX(i.Position.X)
+		if not dragging then return end
+		if dragInput.UserInputType == Enum.UserInputType.Touch then
+			if i ~= dragInput then return end
+		elseif i.UserInputType ~= Enum.UserInputType.MouseMovement then
+			return
 		end
+		FromX(i.Position.X)
 	end)
 	Connect(UIS.InputEnded, function(i)
-		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-			if dragging then
-				dragging = false
-				Grow(false)
-			end
+		if not dragging then return end
+		if i == dragInput or (dragInput.UserInputType == Enum.UserInputType.MouseButton1 and i.UserInputType == Enum.UserInputType.MouseButton1) then
+			EndDrag()
 		end
 	end)
 	local saved = ConfigValue(idx)
@@ -948,51 +1559,41 @@ function Elements:AddSlider(idx, cfg)
 	return S
 end
 
--- INPUT: vong sang mo rong ra khi focus, gach duoi chay tu giua
+-- INPUT (liquid): o nhap dang vien thuoc kinh; focus = vien sang len, sac cau vong, nay nhe
 function Elements:AddInput(idx, cfg)
 	local I = NewOption("Input", cfg)
 	local saved = ConfigValue(idx)
 	I.Value = (saved ~= nil) and tostring(saved) or (cfg.Default or "")
 	local el = Element(self.Container, cfg.Title, cfg.Description, 176, cfg.Icon)
+	local white = Color3.new(1, 1, 1)
 	local box = Create("Frame", {
 		Parent = el, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0),
-		Size = UDim2.fromOffset(160, 26), BackgroundColor3 = Theme.Input, BackgroundTransparency = 0.9, BorderSizePixel = 0,
-	}, { Corner(5), Stroke(Theme.InElementBorder, 1, 0.5) })
+		Size = UDim2.fromOffset(160, 28), BackgroundColor3 = white, BackgroundTransparency = 0.9, BorderSizePixel = 0,
+	}, { Round(), Stroke(white, 1, 0.8) })
 	local boxStroke = box:FindFirstChildOfClass("UIStroke")
-	local ring = Create("Frame", {
-		Parent = box, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.new(1, -4, 1, -4), BackgroundTransparency = 1, BorderSizePixel = 0,
-	}, { Corner(8), Stroke(Theme.Accent, 2, 1) })
-	local ringStroke = ring:FindFirstChildOfClass("UIStroke")
+	local bscale = Create("UIScale", { Parent = box, Scale = 1 })
+	local BFX = LensFX(box, UDim.new(1, 0))
 	local tb = Create("TextBox", {
-		Parent = box, Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -16, 1, 0), BackgroundTransparency = 1,
+		Parent = box, Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -24, 1, 0), BackgroundTransparency = 1,
 		ClearTextOnFocus = false, Text = I.Value, PlaceholderText = cfg.Placeholder or "",
-		PlaceholderColor3 = Color3.fromRGB(140, 140, 140), TextColor3 = Theme.Text, TextSize = 12,
+		PlaceholderColor3 = Color3.fromRGB(170, 170, 182), TextColor3 = Theme.Text, TextSize = 12,
 		FontFace = GetFont(), TextXAlignment = Enum.TextXAlignment.Left, ClipsDescendants = true,
-	})
-	local indicator = Create("Frame", {
-		Parent = box, AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, 0),
-		Size = UDim2.new(1, -8, 0, 1), BackgroundColor3 = Theme.InputIndicator, BorderSizePixel = 0,
 	})
 	-- bam vao o nhap: xoa text cu; neu bo ra ma chua go gi thi tra lai gia tri cu
 	local prevText, typed, restoreTo = I.Value, false, nil
 	Connect(tb.Focused, function()
 		prevText, typed = I.Value, false
 		tb.Text = ""
-		Tween(box, 0.2, { BackgroundColor3 = Theme.InputFocused, BackgroundTransparency = 0.5 })
-		Tween(boxStroke, 0.2, { Color = Theme.Accent, Transparency = 0.2 })
-		TweenS(ring, 0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Size = UDim2.new(1, 8, 1, 8) })
-		TweenS(ringStroke, 0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { Transparency = 0.5 })
-		indicator.BackgroundColor3 = Theme.Accent
-		indicator.Size = UDim2.new(0, 0, 0, 2)
-		Tween(indicator, 0.3, { Size = UDim2.new(1, -8, 0, 2) })
+		Tween(box, 0.2, { BackgroundTransparency = 0.82 })
+		Tween(boxStroke, 0.2, { Transparency = 0.35, Thickness = 1.5 })
+		TweenS(bscale, 0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 1.04 })
+		BFX:Set(0.7)
 	end)
 	Connect(tb.FocusLost, function()
-		Tween(box, 0.2, { BackgroundColor3 = Theme.Input, BackgroundTransparency = 0.9 })
-		Tween(boxStroke, 0.2, { Color = Theme.InElementBorder, Transparency = 0.5 })
-		TweenS(ring, 0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out, { Size = UDim2.new(1, -4, 1, -4) })
-		TweenS(ringStroke, 0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { Transparency = 1 })
-		Tween(indicator, 0.25, { Size = UDim2.new(1, -8, 0, 1), BackgroundColor3 = Theme.InputIndicator })
+		Tween(box, 0.2, { BackgroundTransparency = 0.9 })
+		Tween(boxStroke, 0.2, { Transparency = 0.8, Thickness = 1 })
+		TweenS(bscale, 0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out, { Scale = 1 })
+		BFX:Set(0)
 		if not typed then
 			if tb.Text ~= prevText then
 				restoreTo = prevText
@@ -1046,27 +1647,18 @@ function Elements:AddKeybind(idx, cfg)
 	K.Value = Valid(ConfigValue(idx)) or Valid(cfg.Default) or "LeftControl"
 
 	local el = Element(self.Container, cfg.Title, cfg.Description, 118, cfg.Icon)
-	local box = Create("Frame", {
-		Parent = el, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0),
-		Size = UDim2.fromOffset(100, 26), BackgroundColor3 = Theme.Input, BackgroundTransparency = 0.9, BorderSizePixel = 0,
-	}, { Corner(5), Stroke(Theme.InElementBorder, 1, 0.5) })
-	local boxStroke = box:FindFirstChildOfClass("UIStroke")
-	local lbl = Create("TextLabel", {
-		Parent = box, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = KeyLabel(K.Value),
-		TextSize = 12, FontFace = GetFont(), TextColor3 = Theme.Text, TextTransparency = 0,
-		TextTruncate = Enum.TextTruncate.AtEnd,
-	})
-
+	local white = Color3.new(1, 1, 1)
 	local listening = false
+	local box, boxStroke
 	local function Render()
 		if listening then
-			lbl.Text = "..."
-			Tween(lbl, 0.15, { TextTransparency = 0.6 })
+			box.Text = "..."
+			Tween(box, 0.15, { TextTransparency = 0.6 })
 			Tween(boxStroke, 0.15, { Color = Theme.Accent, Transparency = 0.2 })
 		else
-			lbl.Text = KeyLabel(K.Value)
-			Tween(lbl, 0.15, { TextTransparency = 0 })
-			Tween(boxStroke, 0.15, { Color = Theme.InElementBorder, Transparency = 0.5 })
+			box.Text = KeyLabel(K.Value)
+			Tween(box, 0.15, { TextTransparency = 0 })
+			Tween(boxStroke, 0.15, { Color = white, Transparency = 0.75 })
 		end
 	end
 
@@ -1090,7 +1682,8 @@ function Elements:AddKeybind(idx, cfg)
 		Fire(self, name)
 	end
 
-	HitOverlay(el, function()
+	-- nut dat phim: cung kieu + animation voi Button (chi bam dung o nut)
+	box, boxStroke = LiquidBox(el, 100, 28, KeyLabel(K.Value), 12, function()
 		if listening then
 			Cancel()
 			return
@@ -1128,23 +1721,18 @@ function Elements:AddSliderDropdown(idx, cfg)
 	K.Value = {}
 	K.Opened = false
 
-	local el, _, descLbl, holder = Element(self.Container, cfg.Title, cfg.Description, 36, cfg.Icon)
+	local el, _, descLbl, holder = Element(self.Container, cfg.Title, cfg.Description, 44, cfg.Icon)
 	local baseDesc = cfg.Description or ""
-	local ROW_H, ROW_GAP, PAD_T, PAD_B = 44, 4, 2, 12
+	local ROW_H, ROW_GAP, PAD_T, PAD_B = 48, 6, 2, 12
+	local KW, KH = 22, 16      -- nut keo luc nghi (giong Slider)
+	local LW, LH = 38, 28      -- nut keo luc phong to (kinh)
+	local white, black = Color3.new(1, 1, 1), Color3.new(0, 0, 0)
 	local n = #items
 	local BODY_H = n * ROW_H + math.max(n - 1, 0) * ROW_GAP + PAD_T + PAD_B
 
-	-- mui ten (xoay 180 do khi mo)
-	local chev = Create("Frame", {
-		Parent = el, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0, 17),
-		Size = UDim2.fromOffset(10, 10), BackgroundTransparency = 1,
-	})
-	for _, c in ipairs({ { -2.1, 45 }, { 2.1, -45 } }) do
-		Create("Frame", {
-			Parent = chev, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, c[1], 0.5, 1),
-			Size = UDim2.fromOffset(6, 1), Rotation = c[2], BackgroundColor3 = Theme.Text, BackgroundTransparency = 0.2, BorderSizePixel = 0,
-		})
-	end
+	-- nut mui ten: cung kieu + animation voi Button (xoay 180 do khi mo)
+	local headerBox, _, headerCtl = LiquidBox(el, 28, 28, "", 12)
+	local chev = Chevron(headerBox, UDim2.fromScale(0.5, 0.5), Vector2.new(0.5, 0.5))
 
 	-- phan than: nam duoi header, cao 0 luc dong; el tu gian (AutomaticSize) nen cac element duoi bi day xuong
 	local headerH = 34
@@ -1174,27 +1762,34 @@ function Elements:AddSliderDropdown(idx, cfg)
 		r.cell = Create("Frame", { Parent = content, Size = UDim2.new(1, 0, 0, ROW_H), BackgroundTransparency = 1, LayoutOrder = i })
 		r.card = Create("CanvasGroup", { Parent = r.cell, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1 })
 		NewLabel(r.card, r.name, 13, Enum.FontWeight.Regular, Theme.Text, 0, {
-			Size = UDim2.new(1, -64, 0, 18), AutomaticSize = Enum.AutomaticSize.None, TextWrapped = false,
+			Size = UDim2.new(1, 0, 0, 18), AutomaticSize = Enum.AutomaticSize.None, TextWrapped = false,
 		})
-		r.valLbl = NewLabel(r.card, "", 12, Enum.FontWeight.Regular, Theme.Text, 0.2, {
-			AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0), Size = UDim2.fromOffset(60, 18),
-			AutomaticSize = Enum.AutomaticSize.None, TextWrapped = false, TextXAlignment = Enum.TextXAlignment.Right,
-		})
+		-- o so (vien thuoc kinh, bam vao de nhap gia tri) + thanh keo giong Slider
+		r.valLbl = Create("TextBox", {
+			Parent = r.card, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0, 34),
+			Size = UDim2.fromOffset(60, 24), BackgroundColor3 = white, BackgroundTransparency = 0.9,
+			BorderSizePixel = 0, Text = "", ClearTextOnFocus = false, TextSize = 12, FontFace = GetFont(Enum.FontWeight.Medium),
+			TextColor3 = Theme.Text, TextXAlignment = Enum.TextXAlignment.Center, ClipsDescendants = true,
+		}, { Round(), Stroke(white, 1, 0.8) })
+		r.valStroke = r.valLbl:FindFirstChildOfClass("UIStroke")
 		r.rail = Create("Frame", {
-			Parent = r.card, Position = UDim2.fromOffset(0, 22), Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1,
+			Parent = r.card, Position = UDim2.fromOffset(0, 20), Size = UDim2.new(1, -68, 0, 28), BackgroundTransparency = 1,
 		})
-		local line = Create("Frame", {
+		r.line = Create("Frame", {
 			Parent = r.rail, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
-			Size = UDim2.new(1, -10, 0, 2), BackgroundColor3 = Theme.SliderRail, BorderSizePixel = 0,
+			Size = UDim2.new(1, -LW, 0, 6), BackgroundColor3 = white, BackgroundTransparency = 0.82, BorderSizePixel = 0,
 		}, { Round() })
 		r.fill = Create("Frame", {
-			Parent = line, Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = Theme.Accent, BorderSizePixel = 0,
+			Parent = r.line, Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = Theme.Accent, BorderSizePixel = 0,
 		}, { Round() })
 		r.dot = Create("Frame", {
-			Parent = r.rail, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 5, 0.5, 0),
-			Size = UDim2.fromOffset(10, 10), BackgroundColor3 = Theme.Accent, BorderSizePixel = 0,
-		}, { Round(), Stroke(Theme.Accent, 4, 1) })
+			Parent = r.line, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 0, 0.5, 0),
+			Size = UDim2.fromOffset(KW, KH), BackgroundColor3 = white, BorderSizePixel = 0, ZIndex = 3,
+		}, { Round(), Stroke(black, 1, 0.85) })
 		r.dotStroke = r.dot:FindFirstChildOfClass("UIStroke")
+		r.dFX = LensFX(r.dot, UDim.new(1, 0))
+		r.lensOn, r.hover, r.editing = false, false, false
+		Library:_LensRegister(r.dot, { On = function() return r.lensOn end })
 		rows[i] = r
 		byName[r.name] = r
 	end
@@ -1217,8 +1812,8 @@ function Elements:AddSliderDropdown(idx, cfg)
 		v = math.floor(v * m + 0.5) / m
 		K.Value[r.name] = v
 		local frac = (r.max == r.min) and 0 or (v - r.min) / (r.max - r.min)
-		r.valLbl.Text = tostring(v) .. r.suffix
-		local dp = UDim2.new(frac, 5 - 10 * frac, 0.5, 0)
+		if not r.editing then r.valLbl.Text = tostring(v) .. r.suffix end
+		local dp = UDim2.new(frac, 0, 0.5, 0)
 		local fs = UDim2.new(frac, 0, 1, 0)
 		if smooth then
 			TweenS(r.dot, 0.08, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { Position = dp })
@@ -1257,41 +1852,103 @@ function Elements:AddSliderDropdown(idx, cfg)
 		end
 	end
 
-	-- keo slider (1 bo xu ly chung cho moi hang)
-	local active
+	-- keo slider (1 bo xu ly chung cho moi hang) - cung animation voi Slider (nut keo phong to thanh thau kinh)
+	local active, activeInput, grabOff, lockedSF
 	local function Grow(r, on)
 		if on then
-			TweenS(r.dot, 0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Size = UDim2.fromOffset(16, 16) })
-			TweenS(r.dotStroke, 0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { Transparency = 0.65 })
+			r.lensOn = true
+			TweenS(r.dot, 0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out, {
+				Size = UDim2.fromOffset(LW, LH), BackgroundTransparency = 0.5,
+			})
+			Tween(r.dotStroke, 0.2, { Color = white, Transparency = 0.6 })
+			r.dFX:Set(1)
 		else
-			TweenS(r.dot, 0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Size = UDim2.fromOffset(10, 10) })
-			TweenS(r.dotStroke, 0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { Transparency = 1 })
+			r.lensOn = false
+			local w, h = KW, KH
+			if r.hover then w, h = KW + 3, KH + 2 end
+			TweenS(r.dot, 0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out, {
+				Size = UDim2.fromOffset(w, h), BackgroundTransparency = 0,
+			})
+			Tween(r.dotStroke, 0.25, { Color = black, Transparency = 0.85 })
+			r.dFX:Set(0)
 		end
 	end
 	local function FromX(r, x)
-		local w = r.rail.AbsoluteSize.X - 10
+		local w = r.line.AbsoluteSize.X
 		if w <= 0 then return end
-		local frac = math.clamp((x - r.rail.AbsolutePosition.X - 5) / w, 0, 1)
+		local frac = math.clamp((x + grabOff - r.line.AbsolutePosition.X) / w, 0, 1)
 		SetItem(r, r.min + (r.max - r.min) * frac, true)
 	end
+	local function EndDrag()
+		if not active then return end
+		local r = active
+		active, activeInput = nil, nil
+		UnlockScroll(lockedSF)
+		lockedSF = nil
+		Grow(r, false)
+	end
 	for _, r in ipairs(rows) do
-		Connect(r.rail.InputBegan, function(i)
-			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-				active = r
-				Grow(r, true)
-				FromX(r, i.Position.X)
-			end
+		-- chi nut keo moi bat dau keo duoc (khong nhay nut khi bam vao thanh)
+		local dotHit = Create("TextButton", {
+			Parent = r.dot, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+			Size = UDim2.new(1, 16, 1, 14), BackgroundTransparency = 1, Text = "", AutoButtonColor = false,
+			BorderSizePixel = 0, ZIndex = 10,
+		})
+		Connect(dotHit.MouseEnter, function()
+			r.hover = true
+			if active ~= r then Grow(r, false) end
+		end)
+		Connect(dotHit.MouseLeave, function()
+			r.hover = false
+			if active ~= r then Grow(r, false) end
+		end)
+		Connect(dotHit.InputBegan, function(i)
+			if not IsPress(i) or active then return end
+			active, activeInput = r, i
+			grabOff = (r.dot.AbsolutePosition.X + r.dot.AbsoluteSize.X / 2) - i.Position.X
+			lockedSF = LockScroll(el)
+			Grow(r, true)
+		end)
+		-- o so: bam vao de go gia tri
+		Connect(r.valLbl.MouseEnter, function()
+			if not r.editing then Tween(r.valLbl, 0.15, { BackgroundTransparency = 0.84 }) end
+		end)
+		Connect(r.valLbl.MouseLeave, function()
+			if not r.editing then Tween(r.valLbl, 0.15, { BackgroundTransparency = 0.9 }) end
+		end)
+		Connect(r.valLbl.Focused, function()
+			r.editing = true
+			r.valLbl.Text = ""
+			Tween(r.valLbl, 0.15, { BackgroundTransparency = 0.78 })
+			Tween(r.valStroke, 0.2, { Transparency = 0.3, Thickness = 1.5 })
+		end)
+		Connect(r.valLbl.FocusLost, function()
+			r.editing = false
+			local nv = tonumber(r.valLbl.Text)
+			if nv then SetItem(r, nv, true) end
+			r.valLbl.Text = tostring(K.Value[r.name]) .. r.suffix
+			Tween(r.valLbl, 0.15, { BackgroundTransparency = 0.9 })
+			Tween(r.valStroke, 0.2, { Transparency = 0.8, Thickness = 1 })
+		end)
+		Connect(r.valLbl:GetPropertyChangedSignal("Text"), function()
+			if not r.editing then return end
+			local clean = r.valLbl.Text:gsub("[^%d%.%-]", "")
+			if clean ~= r.valLbl.Text then r.valLbl.Text = clean end
 		end)
 	end
 	Connect(UIS.InputChanged, function(i)
-		if active and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
-			FromX(active, i.Position.X)
+		if not active then return end
+		if activeInput.UserInputType == Enum.UserInputType.Touch then
+			if i ~= activeInput then return end
+		elseif i.UserInputType ~= Enum.UserInputType.MouseMovement then
+			return
 		end
+		FromX(active, i.Position.X)
 	end)
 	Connect(UIS.InputEnded, function(i)
-		if active and (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then
-			Grow(active, false)
-			active = nil
+		if not active then return end
+		if i == activeInput or (activeInput.UserInputType == Enum.UserInputType.MouseButton1 and i.UserInputType == Enum.UserInputType.MouseButton1) then
+			EndDrag()
 		end
 	end)
 
@@ -1304,13 +1961,20 @@ function Elements:AddSliderDropdown(idx, cfg)
 		headerH = math.max(34, holder.AbsoluteSize.Y)
 		hit.Size = UDim2.new(1, 0, 0, headerH)
 		body.Position = UDim2.fromOffset(0, headerH)
-		chev.Position = UDim2.new(1, -14, 0, headerH / 2)
+		headerBox.Position = UDim2.new(1, -(12 + 14), 0, headerH / 2)
 	end
 	Connect(holder:GetPropertyChangedSignal("AbsoluteSize"), Relayout)
 	Relayout()
 	Connect(hit.MouseEnter, function() Tween(el, 0.1, { BackgroundTransparency = 0.83 }) end)
-	Connect(hit.MouseLeave, function() Tween(el, 0.1, { BackgroundTransparency = 0.87 }) end)
-	Connect(hit.MouseButton1Down, function() Tween(el, 0.1, { BackgroundTransparency = 0.9 }) end)
+	Connect(hit.MouseLeave, function()
+		Tween(el, 0.1, { BackgroundTransparency = 0.87 })
+		headerCtl.Up(false)
+	end)
+	-- nut mui ten nam duoi vung bam cua header -> day su kien bam sang nut de co du animation
+	Connect(hit.MouseButton1Down, function()
+		Tween(el, 0.1, { BackgroundTransparency = 0.9 })
+		headerCtl.Down()
+	end)
 	Connect(hit.MouseButton1Up, function() Tween(el, 0.1, { BackgroundTransparency = 0.83 }) end)
 
 	-- mo / dong: body truot xuong, cac hang truot + hien lan luot
@@ -1327,7 +1991,7 @@ function Elements:AddSliderDropdown(idx, cfg)
 			for i, r in ipairs(rows) do
 				r.card.GroupTransparency = 1
 				r.card.Position = UDim2.fromOffset(0, -14)
-				task.delay(0.06 * (i - 1), function()
+				Delay(0.06 * (i - 1), function()
 					if token ~= my or Library.Unloaded then return end
 					TweenS(r.card, 0.35, Enum.EasingStyle.Quint, Enum.EasingDirection.Out, {
 						GroupTransparency = 0, Position = UDim2.fromOffset(0, 0),
@@ -1338,7 +2002,7 @@ function Elements:AddSliderDropdown(idx, cfg)
 			-- nguoc lai luc mo: hang cuoi truot len + mo dan truoc, hang dau sau cung, trong khi khung co dan len
 			local cnt = #rows
 			for i, r in ipairs(rows) do
-				task.delay(0.03 * (cnt - i), function()
+				Delay(0.03 * (cnt - i), function()
 					if token ~= my or Library.Unloaded then return end
 					TweenS(r.card, 0.45, Enum.EasingStyle.Quint, Enum.EasingDirection.Out, {
 						GroupTransparency = 1, Position = UDim2.fromOffset(0, -14),
@@ -1352,7 +2016,10 @@ function Elements:AddSliderDropdown(idx, cfg)
 			end)
 		end
 	end
-	Connect(hit.MouseButton1Click, function() SetOpen(not K.Opened) end)
+	Connect(hit.MouseButton1Click, function()
+		headerCtl.Up(true)
+		SetOpen(not K.Opened)
+	end)
 	function K:Open() SetOpen(true) end
 	function K:Close() SetOpen(false) end
 	function K:Toggle() SetOpen(not K.Opened) end
@@ -1364,7 +2031,7 @@ function Elements:AddSliderDropdown(idx, cfg)
 	return K
 end
 
--- DROPDOWN: danh sach bung xuong, muc truot vao lan luot, mui ten xoay
+-- DROPDOWN (liquid): chi bam DUNG o dropdown moi mo. Danh sach la kinh mo, hien o RIA PHAI cua UI (khong de len UI)
 function Elements:AddDropdown(idx, cfg)
 	local D = NewOption("Dropdown", cfg)
 	D.Values = cfg.Values or {}
@@ -1391,24 +2058,15 @@ function Elements:AddDropdown(idx, cfg)
 	end
 	local el, _, descLbl = Element(self.Container, cfg.Title, cfg.Description, 136, cfg.Icon)
 	local baseDesc = cfg.Description or ""
-	local box = Create("Frame", {
-		Parent = el, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0),
-		Size = UDim2.fromOffset(120, 26), BackgroundColor3 = Theme.Input, BackgroundTransparency = 0.9, BorderSizePixel = 0,
-	}, { Corner(5), Stroke(Theme.InElementBorder, 1, 0.5) })
-	local text = NewLabel(box, "--", 12, Enum.FontWeight.Regular, Theme.Text, 0, {
-		Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -26, 1, 0), AutomaticSize = Enum.AutomaticSize.None,
-		TextWrapped = false, TextTruncate = Enum.TextTruncate.AtEnd,
+	-- nut chon: cung kieu + animation voi Button (giu = phong to thau kinh, nha = bung ve + tia sang)
+	local box = LiquidBox(el, 120, 28, "", 12)
+	-- chu nam trong TextLabel rieng (khong dung UIPadding tren box vi no thu nho ca vien cau vong / tia sang)
+	local text = Create("TextLabel", {
+		Parent = box, BackgroundTransparency = 1, Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -34, 1, 0),
+		Text = "--", TextSize = 12, FontFace = GetFont(Enum.FontWeight.Medium), TextColor3 = Theme.Text,
+		TextTruncate = Enum.TextTruncate.AtEnd, TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 7,
 	})
-	local chev = Create("Frame", {
-		Parent = box, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0),
-		Size = UDim2.fromOffset(10, 10), BackgroundTransparency = 1,
-	})
-	for _, c in ipairs({ { -2.1, 45 }, { 2.1, -45 } }) do
-		Create("Frame", {
-			Parent = chev, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, c[1], 0.5, 1),
-			Size = UDim2.fromOffset(6, 1), Rotation = c[2], BackgroundColor3 = Theme.Text, BackgroundTransparency = 0.2, BorderSizePixel = 0,
-		})
-	end
+	local chev = Chevron(box, UDim2.new(1, -10, 0.5, 0), Vector2.new(0.5, 0.5))
 
 	local function Display()
 		if D.Multi then
@@ -1450,7 +2108,7 @@ function Elements:AddDropdown(idx, cfg)
 	end
 	function D:SetValues(vals) D.Values = vals or {} end
 
-	local holder, blocker
+	local holder, blocker, holderGlass, holderLens
 	-- [VA 3] connection rieng cho moi lan mo dropdown, khai bao TRUOC Close
 	local openConns = {}
 	local function Close()
@@ -1462,16 +2120,24 @@ function Elements:AddDropdown(idx, cfg)
 		table.clear(openConns)
 		TweenS(chev, 0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out, { Rotation = 0 })
 		if blocker then SafeDestroy(blocker) blocker = nil end
-		local h = holder
-		holder = nil
-		refresh = nil
+		local h, hg, hl = holder, holderGlass, holderLens
+		holder, holderGlass, holderLens, refresh = nil, nil, nil, nil
 		if h then
+			local function Kill()
+				if hg then Library:_GlassUnregister(hg) end
+				if hl then Library:_GlassUnregister(hl) end
+				SafeDestroy(h)
+			end
+			if Library.AnimOff then
+				Kill()
+				return
+			end
 			local st = h:FindFirstChildOfClass("UIStroke")
 			if st then TweenS(st, 0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.In, { Transparency = 1 }) end
 			local tw = TweenS(h, 0.2, Enum.EasingStyle.Quint, Enum.EasingDirection.In, {
 				Size = UDim2.fromOffset(h.Size.X.Offset, 0), BackgroundTransparency = 1,
 			})
-			tw.Completed:Connect(function() SafeDestroy(h) end)
+			tw.Completed:Connect(Kill)
 		end
 	end
 	local function Open()
@@ -1487,30 +2153,73 @@ function Elements:AddDropdown(idx, cfg)
 			Parent = gui, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", ZIndex = 49, AutoButtonColor = false,
 		})
 		C(blocker.MouseButton1Click, Close)
+		local main = el:FindFirstAncestor("Window")
 		local n = #D.Values
-		local h = math.min(n, 6) * 36 + 4
+		local h = math.min(n, 6) * 38 + 4
 		local w = 170
 		local usc = Library._uiScale or 1
-		local bp, bs = box.AbsolutePosition, box.AbsoluteSize
-		local vp = gui.AbsoluteSize
-		local main = Library[1] and Library[1].Main
-		local rightEdge = main and main.AbsolutePosition.X + main.AbsoluteSize.X or (bp.X + bs.X)
-		local x = rightEdge + 10
-		if x + w * usc > vp.X - 4 then x = (main and main.AbsolutePosition.X or bp.X) - w * usc - 10 end
-		x = math.clamp(x, 4, vp.X - w * usc - 4)
-		local y = math.clamp(bp.Y + bs.Y / 2 - h * usc / 2, 4, vp.Y - h * usc - 4)
+		-- vi tri: RIA PHAI cua UI (het cho thi sang ria trai), thang hang voi o dropdown
+		local function Target()
+			local vp = gui.AbsoluteSize
+			local bp = box.AbsolutePosition
+			local x
+			if main and main.Parent then
+				local mp, ms = main.AbsolutePosition, main.AbsoluteSize
+				x = mp.X + ms.X + 8
+				if x + w * usc > vp.X - 4 then
+					local lx = mp.X - w * usc - 8
+					x = (lx >= 4) and lx or math.max(4, vp.X - w * usc - 4)
+				end
+			else
+				x = math.clamp(bp.X + box.AbsoluteSize.X + 8, 4, math.max(4, vp.X - w * usc - 4))
+			end
+			local y = math.clamp(bp.Y, 4, math.max(4, vp.Y - h * usc - 4))
+			return x, y
+		end
+
+		local tier = Library.TierId
+		local gp = Library.GlassParams[tier]
+		local bgColor, bgT, rimColor, rimTarget, radius
+		if tier == 0 then
+			bgColor, bgT, rimColor, rimTarget, radius = Theme.DropdownHolder, 0.05, Theme.DropdownBorder, 0, 7
+		else
+			bgColor, bgT, rimColor, rimTarget, radius = Color3.fromRGB(34, 34, 42), math.clamp(gp.bgT - 0.1, 0.25, 0.8), Color3.new(1, 1, 1), 0.7, 14
+		end
+		local x, y = Target()
 		holder = Create("Frame", {
 			Parent = gui, Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, 0), ZIndex = 50,
-			BackgroundColor3 = Color3.fromRGB(185, 205, 225), BackgroundTransparency = Library.PerformanceMode and 0.08 or 0.22, BorderSizePixel = 0, ClipsDescendants = true,
-		}, { Corner(10), Stroke(Color3.fromRGB(220, 235, 255), 1, 0.45), Create("UIScale", { Scale = usc }) })
-		if not Library.PerformanceMode then
-			Create("UIGradient", { Parent = holder, Rotation = 35, Color = ColorSequence.new(Color3.fromRGB(235, 245, 255), Color3.fromRGB(105, 130, 160)), Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.78), NumberSequenceKeypoint.new(1, 0.9) }) })
+			BackgroundColor3 = bgColor, BackgroundTransparency = 1, BorderSizePixel = 0, ClipsDescendants = true,
+		}, { Corner(radius), Stroke(rimColor, 1, 1), Create("UIScale", { Scale = usc }) })
+		holderGlass = Library:_GlassRegister(holder, { Radius = function() return radius * usc end })
+		holderLens = Library:_LensRegister(holder, { On = function() return D.Opened end })
+		LensFX(holder, UDim.new(0, radius)):Set(1)
+		if tier > 0 then
+			Create("Frame", {
+				Parent = holder, Size = UDim2.new(1, 0, 0.5, 0), BackgroundColor3 = Color3.new(1, 1, 1),
+				BackgroundTransparency = gp.sheenT + 0.04, BorderSizePixel = 0,
+			}, { Create("UIGradient", {
+				Rotation = 90, Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(1, 1) }),
+			}) })
 		end
-		local myHolder = holder
 		TweenS(holder, 0.32, Enum.EasingStyle.Quint, Enum.EasingDirection.Out, {
-			Size = UDim2.fromOffset(w, h), Position = UDim2.fromOffset(x, y), BackgroundTransparency = 0.05,
+			Size = UDim2.fromOffset(w, h), BackgroundTransparency = bgT,
 		})
-		TweenS(holder:FindFirstChildOfClass("UIStroke"), 0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { Transparency = 0 })
+		TweenS(holder:FindFirstChildOfClass("UIStroke"), 0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { Transparency = rimTarget })
+
+		-- bam theo UI khi keo cua so; UI bi an thi dong luon
+		local lastX, lastY = x, y
+		C(RunService.RenderStepped, function()
+			if not holder then return end
+			if main and (not main.Parent or not main.Visible) then
+				Close()
+				return
+			end
+			local tx, ty = Target()
+			if tx ~= lastX or ty ~= lastY then
+				lastX, lastY = tx, ty
+				holder.Position = UDim2.fromOffset(tx, ty)
+			end
+		end)
 
 		local scroll = Create("ScrollingFrame", {
 			Parent = holder, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0,
@@ -1522,42 +2231,57 @@ function Elements:AddDropdown(idx, cfg)
 				PaddingTop = UDim.new(0, 4), PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4),
 			}),
 		})
+		-- item chon: giong tab chon (nen sang + vien, chu ro; item khac chu mo 0.4). Do hoa thap: them thanh xanh ben trai
 		local items = {}
+		local glass = tier > 0
+		local white = Color3.new(1, 1, 1)
+		local selBg = glass and 0.8 or 0.89
 		for i, v in ipairs(D.Values) do
+			local function IsSel() return (D.Multi and D.Value[v]) or (not D.Multi and D.Value == v) end
 			local b = Create("TextButton", {
-				Parent = scroll, Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = Color3.new(1, 1, 1),
+				Parent = scroll, Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = white,
 				BackgroundTransparency = 1, Text = "", AutoButtonColor = false, LayoutOrder = i, BorderSizePixel = 0,
-			}, { Corner(5) })
-			local lbl = NewLabel(b, tostring(v), 13, Enum.FontWeight.Regular, Theme.Text, 1, {
+			}, { Corner(tier == 0 and 6 or 9) })
+			local bStroke = Stroke(glass and white or Theme.ElementBorder, 1, 1)
+			bStroke.Parent = b
+			local lbl = NewLabel(b, tostring(v), 13, Enum.FontWeight.Medium, Theme.Text, 1, {
 				Position = UDim2.fromOffset(2, 0), Size = UDim2.new(1, -20, 1, 0), AutomaticSize = Enum.AutomaticSize.None, TextWrapped = false,
 			})
+			local lscale = Create("UIScale", { Parent = lbl, Scale = 1 })
 			local pill = Create("Frame", {
 				Parent = b, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0),
 				Size = UDim2.fromOffset(3, 0), BackgroundColor3 = Theme.Accent, BorderSizePixel = 0, Visible = false,
 			}, { Corner(2) })
-			items[v] = { b = b, pill = pill }
-			-- O muc do hoa thap nhat: hien dong bo, khong co stagger animation.
-			if Library.PerformanceMode then
-				lbl.TextTransparency = 0
+			local fx = LensFX(b, UDim.new(0, tier == 0 and 6 or 9))
+			local it = { b = b, pill = pill, stroke = bStroke, lbl = lbl, fx = fx, shown = false }
+			items[v] = it
+			-- muc truot vao + hien dan (tat animation: hien ngay)
+			if Library.AnimOff then
+				it.shown = true
+				lbl.TextTransparency = IsSel() and 0 or 0.4
 				lbl.Position = UDim2.fromOffset(12, 0)
 			else
-				task.delay(0.04 * (i - 1) + 0.05, function()
+				Delay(0.04 * (i - 1) + 0.05, function()
 					if lbl.Parent then
+						it.shown = true
 						TweenS(lbl, 0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out, {
-							TextTransparency = 0, Position = UDim2.fromOffset(12, 0),
+							TextTransparency = IsSel() and 0 or 0.4, Position = UDim2.fromOffset(12, 0),
 						})
 					end
 				end)
 			end
 			C(b.MouseEnter, function()
-				local sel = D.Multi and D.Value[v] or D.Value == v
-				if not sel then Tween(b, 0.1, { BackgroundTransparency = 0.93 }) end
+				if not IsSel() then Tween(b, 0.1, { BackgroundTransparency = 0.95 }) end
 			end)
 			C(b.MouseLeave, function()
-				local sel = D.Multi and D.Value[v] or D.Value == v
-				if not sel then Tween(b, 0.1, { BackgroundTransparency = 1 }) end
+				if not IsSel() then Tween(b, 0.1, { BackgroundTransparency = 1 }) end
+				if glass then TweenS(lscale, 0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 1 }) end
+			end)
+			C(b.MouseButton1Down, function()
+				if glass then TweenS(lscale, 0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 1.14 }) end
 			end)
 			C(b.MouseButton1Click, function()
+				TweenS(lscale, 0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 1 })
 				if D.Multi then
 					local new = {}
 					for k in pairs(D.Value) do new[k] = true end
@@ -1571,25 +2295,26 @@ function Elements:AddDropdown(idx, cfg)
 		end
 		refresh = function()
 			for v, it in pairs(items) do
-				local sel = D.Multi and D.Value[v] or D.Value == v
-				if sel then
+				local sel = (D.Multi and D.Value[v]) or (not D.Multi and D.Value == v)
+				sel = sel and true or false
+				if sel and not glass then
 					it.pill.Visible = true
 					TweenS(it.pill, 0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Size = UDim2.fromOffset(3, 14) })
 				else
 					it.pill.Visible = false
 					it.pill.Size = UDim2.fromOffset(3, 0)
 				end
-				Tween(it.b, 0.15, { BackgroundTransparency = sel and 0.89 or 1 })
+				Tween(it.b, 0.15, { BackgroundTransparency = sel and selBg or 1 })
+				Tween(it.stroke, 0.15, { Transparency = (sel and not glass) and 0.5 or 1 })
+				if it.shown then Tween(it.lbl, 0.15, { TextTransparency = sel and 0 or 0.4 }) end
+				it.fx:Set((sel and glass) and 0.6 or 0)
 			end
 		end
 		refresh()
 	end
 
-	local dropdownHit = Create("TextButton", {
-		Parent = box, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "",
-		AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 12,
-	})
-	Connect(dropdownHit.MouseButton1Click, function()
+	-- chi o nut (box) moi bam duoc, bam cho khac tren hang khong mo
+	Connect(box.MouseButton1Click, function()
 		if D.Opened then Close() else Open() end
 	end)
 
@@ -1656,6 +2381,59 @@ local function EnsureNotifyHolder()
 	return NotifyHolder
 end
 
+-- The thong bao dang kinh (cung phong cach voi popup Dropdown): bo tron lon, vien sang, vet sang tren dinh.
+local function NotifyCard(wrap)
+	local tier = Library.TierId
+	local gp = Library.GlassParams[tier]
+	local bgColor, bgT, rimColor, rimT, radius
+	if tier == 0 then
+		bgColor, bgT, rimColor, rimT, radius = Theme.DropdownHolder, 0.08, Theme.DropdownBorder, 0, 10
+	else
+		bgColor, bgT, rimColor, rimT, radius = Color3.fromRGB(34, 34, 42), math.clamp(gp.bgT - 0.1, 0.25, 0.8), Color3.new(1, 1, 1), 0.7, 14
+	end
+	local card = Create("Frame", {
+		Parent = wrap, Position = UDim2.new(1, 30, 0, 0), Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = bgColor, BackgroundTransparency = bgT, BorderSizePixel = 0,
+	}, { Corner(radius), Stroke(rimColor, 1, rimT) })
+	if tier > 0 then
+		-- vet sang nua tren
+		Create("Frame", {
+			Parent = card, Size = UDim2.new(1, 0, 0.5, 0), BackgroundColor3 = Color3.new(1, 1, 1),
+			BackgroundTransparency = gp.sheenT + 0.04, BorderSizePixel = 0,
+		}, { Corner(radius), Create("UIGradient", {
+			Rotation = 90, Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(1, 1) }),
+		}) })
+	end
+	-- thanh nhan xanh nho ben trai (dong bo voi muc chon cua Tab / Dropdown)
+	Create("Frame", {
+		Parent = card, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 8, 0.5, 0),
+		Size = UDim2.new(0, 3, 1, -26), BackgroundColor3 = Theme.Accent, BorderSizePixel = 0,
+	}, { Corner(2) })
+	return card
+end
+
+-- Nut X tron cua thong bao (hover sang, nhan = nay)
+local function NotifyClose(card)
+	local b = Create("TextButton", {
+		Parent = card, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 8), Size = UDim2.fromOffset(24, 24),
+		BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = 0.92, Text = "", AutoButtonColor = false, BorderSizePixel = 0,
+	}, { Round(), Stroke(Color3.new(1, 1, 1), 1, 0.85) })
+	local sc = Create("UIScale", { Parent = b, Scale = 1 })
+	DrawX(b, 9, Theme.Text)
+	Connect(b.MouseEnter, function() Tween(b, 0.1, { BackgroundTransparency = 0.84 }) end)
+	Connect(b.MouseLeave, function()
+		Tween(b, 0.1, { BackgroundTransparency = 0.92 })
+		TweenS(sc, 0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 1 })
+	end)
+	Connect(b.MouseButton1Down, function()
+		TweenS(sc, 0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 1.15 })
+	end)
+	Connect(b.MouseButton1Up, function()
+		TweenS(sc, 0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 1 })
+	end)
+	return b
+end
+
 function Library:Notify(cfg)
 	-- [VA 2] khong tao GUI moi sau khi Unload, tra ve doi tuong gia de code goi N:Close() khong loi
 	if Library.Unloaded then
@@ -1666,16 +2444,13 @@ function Library:Notify(cfg)
 	local wrap = Create("Frame", {
 		Parent = NotifyHolder, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
 	})
-	local card = Create("Frame", {
-		Parent = wrap, Position = UDim2.new(1, 30, 0, 0), Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
-		BackgroundColor3 = Color3.fromRGB(45, 45, 45), BackgroundTransparency = 0.25, BorderSizePixel = 0,
-	}, { Corner(8), Stroke(Theme.AcrylicBorder, 1, 0.5) })
+	local card = NotifyCard(wrap)
 	local content = Create("Frame", {
 		Parent = card, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
 	}, {
 		Create("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }),
 		Create("UIPadding", {
-			PaddingTop = UDim.new(0, 12), PaddingBottom = UDim.new(0, 12), PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 30),
+			PaddingTop = UDim.new(0, 12), PaddingBottom = UDim.new(0, 12), PaddingLeft = UDim.new(0, 22), PaddingRight = UDim.new(0, 38),
 		}),
 	})
 	NewLabel(content, cfg.Title or "", 13, Enum.FontWeight.SemiBold, Theme.Text, 0, { LayoutOrder = 1 })
@@ -1685,11 +2460,7 @@ function Library:Notify(cfg)
 	if cfg.SubContent and cfg.SubContent ~= "" then
 		NewLabel(content, cfg.SubContent, 12, Enum.FontWeight.Regular, Theme.Text, 0.5, { LayoutOrder = 3 })
 	end
-	local closeBtn = Create("TextButton", {
-		Parent = card, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -6, 0, 6), Size = UDim2.fromOffset(22, 22),
-		BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, BorderSizePixel = 0,
-	}, { Corner(5) })
-	DrawX(closeBtn, 9, Theme.Text)
+	local closeBtn = NotifyClose(card)
 
 	local N, closed = {}, false
 	function N:Close()
@@ -1700,8 +2471,6 @@ function Library:Notify(cfg)
 		end
 		task.delay(0.28, function() SafeDestroy(wrap) end)
 	end
-	Connect(closeBtn.MouseEnter, function() Tween(closeBtn, 0.1, { BackgroundTransparency = 0.93 }) end)
-	Connect(closeBtn.MouseLeave, function() Tween(closeBtn, 0.1, { BackgroundTransparency = 1 }) end)
 	Connect(closeBtn.MouseButton1Click, function() N:Close() end)
 	Tween(card, 0.3, { Position = UDim2.new(0, 0, 0, 0) })
 	task.delay(cfg.Duration or 5, function() N:Close() end)
@@ -1720,16 +2489,13 @@ function Library:NotifyYesNo(cfg)
 	local wrap = Create("Frame", {
 		Parent = NotifyHolder, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
 	})
-	local card = Create("Frame", {
-		Parent = wrap, Position = UDim2.new(1, 30, 0, 0), Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
-		BackgroundColor3 = Color3.fromRGB(45, 45, 45), BackgroundTransparency = 0.25, BorderSizePixel = 0,
-	}, { Corner(8), Stroke(Theme.AcrylicBorder, 1, 0.5) })
+	local card = NotifyCard(wrap)
 	local content = Create("Frame", {
 		Parent = card, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
 	}, {
 		Create("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }),
 		Create("UIPadding", {
-			PaddingTop = UDim.new(0, 12), PaddingBottom = UDim.new(0, 12), PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 30),
+			PaddingTop = UDim.new(0, 12), PaddingBottom = UDim.new(0, 12), PaddingLeft = UDim.new(0, 22), PaddingRight = UDim.new(0, 38),
 		}),
 	})
 	NewLabel(content, cfg.Title or "", 13, Enum.FontWeight.SemiBold, Theme.Text, 0, { LayoutOrder = 1 })
@@ -1742,35 +2508,52 @@ function Library:NotifyYesNo(cfg)
 
 	-- hang nut Co / Khong (padding phai 30 cua content -> bu lai de nut can deu hai ben)
 	local row = Create("Frame", {
-		Parent = content, Size = UDim2.new(1, 18, 0, 30), BackgroundTransparency = 1, LayoutOrder = 4,
+		Parent = content, Size = UDim2.new(1, 16, 0, 32), BackgroundTransparency = 1, LayoutOrder = 4,
 	}, {
 		Create("UIListLayout", {
 			FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder,
 		}),
 	})
 	local function ChoiceButton(text, order, primary)
-		local base = primary and Theme.Accent or Color3.new(1, 1, 1)
-		local baseT = primary and 0.1 or 0.88
+		local white = Color3.new(1, 1, 1)
+		local baseT = primary and 0.1 or 0.86
 		local b = Create("TextButton", {
-			Parent = row, Size = UDim2.new(0.5, -4, 1, 0), LayoutOrder = order, BackgroundColor3 = base, BackgroundTransparency = baseT,
+			Parent = row, Size = UDim2.new(0.5, -4, 1, 0), LayoutOrder = order,
+			BackgroundColor3 = primary and Theme.Accent or white, BackgroundTransparency = baseT,
 			Text = text, TextSize = 13, FontFace = GetFont(Enum.FontWeight.SemiBold),
 			TextColor3 = primary and Color3.fromRGB(20, 20, 20) or Theme.Text, AutoButtonColor = false, BorderSizePixel = 0,
-		}, { Corner(6) })
-		if not primary then
-			Stroke(Theme.InElementBorder, 1, 0.5).Parent = b
-		end
-		Connect(b.MouseEnter, function() Tween(b, 0.1, { BackgroundTransparency = primary and 0 or 0.8 }) end)
-		Connect(b.MouseLeave, function() Tween(b, 0.1, { BackgroundTransparency = baseT }) end)
+		}, { Round(), Stroke(white, 1, primary and 0.6 or 0.75) })
+		local bst = b:FindFirstChildOfClass("UIStroke")
+		local sc = Create("UIScale", { Parent = b, Scale = 1 })
+		local fx = LensFX(b, UDim.new(1, 0))
+		local held = false
+		Connect(b.MouseEnter, function() Tween(b, 0.1, { BackgroundTransparency = primary and 0.02 or 0.8 }) end)
+		Connect(b.MouseLeave, function()
+			Tween(b, 0.1, { BackgroundTransparency = baseT })
+			if held then
+				held = false
+				TweenS(sc, 0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 1 })
+				fx:Set(0)
+			end
+		end)
+		Connect(b.MouseButton1Down, function()
+			held = true
+			TweenS(sc, 0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 1.06 })
+			Tween(bst, 0.2, { Transparency = 0.45 })
+			fx:Set(1)
+		end)
+		Connect(b.MouseButton1Up, function()
+			held = false
+			TweenS(sc, 0.45, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 1 })
+			Tween(bst, 0.3, { Transparency = primary and 0.6 or 0.75 })
+			fx:Set(0)
+		end)
 		return b
 	end
 	local yesBtn = ChoiceButton(cfg.YesText or "Có", 1, true)
 	local noBtn = ChoiceButton(cfg.NoText or "Không", 2, false)
 
-	local closeBtn = Create("TextButton", {
-		Parent = card, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -6, 0, 6), Size = UDim2.fromOffset(22, 22),
-		BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, BorderSizePixel = 0,
-	}, { Corner(5) })
-	DrawX(closeBtn, 9, Theme.Text)
+	local closeBtn = NotifyClose(card)
 
 	local N, answered, result, waiters = {}, false, nil, {}
 	local function Answer(v)
@@ -1793,8 +2576,6 @@ function Library:NotifyYesNo(cfg)
 
 	Connect(yesBtn.MouseButton1Click, function() Answer(true) end)
 	Connect(noBtn.MouseButton1Click, function() Answer(false) end)
-	Connect(closeBtn.MouseEnter, function() Tween(closeBtn, 0.1, { BackgroundTransparency = 0.93 }) end)
-	Connect(closeBtn.MouseLeave, function() Tween(closeBtn, 0.1, { BackgroundTransparency = 1 }) end)
 	Connect(closeBtn.MouseButton1Click, function() Answer(nil) end)
 	Tween(card, 0.3, { Position = UDim2.new(0, 0, 0, 0) })
 
@@ -1977,10 +2758,148 @@ function Library:_ShowTrap()
 	return Stub
 end
 
+----------------------------------------------------------------------
+-- CREDIT: man hinh gioi thieu "UI duoc Make boi ..." chay truoc khi hien UI.
+-- Noi dung duoc ma hoa (XOR + checksum): sua chu / sua bang ma hoa => lib khong tao UI (hien Trap).
+-- Luu y: lop bao ve nay chay phia client, chi can ngan viec sua tay; muon chac hon hay dung obfuscator that su.
+----------------------------------------------------------------------
+local CR_D = {
+	251, 252, 156, 7, 91, 23, 104, 62, 93, 78, 151, 219, 78, 107,
+	122, 125, 63, 68, 204, 143, 164, 43, 53, 39, 45, 63, 23, 5,
+	26, 6, 169, 220, 224, 230, 244, 132, 227, 199, 219, 233,
+}
+local CR_A, CR_B = 81, 92
+local CR_H = 1839011790
+
+local function CreditDecode()
+	local k = CR_A + CR_B
+	local out = {}
+	for i, v in ipairs(CR_D) do
+		out[i] = string.char(bit32.bxor(v, (k + (i - 1) * 7) % 255 + 1))
+	end
+	local str = table.concat(out)
+	local h = 5381
+	for i = 1, #str do h = (h * 33 + str:byte(i)) % 4294967296 end
+	if h ~= CR_H then return nil end
+	local a, b, c = str:match("^(.-)|(.-)|(.-)$")
+	if not a then return nil end
+	return a, b, c, h
+end
+
+local function PlayCredit(gui, logoImage, onDone)
+	local finished = false
+	local function Finish()
+		if finished then return end
+		finished = true
+		if onDone then onDone() end
+	end
+	local l1, l2, l3 = CreditDecode()
+	if not l1 then return Finish() end
+	task.delay(8, Finish) -- failsafe
+
+	local ok = pcall(function()
+		local white = Color3.new(1, 1, 1)
+		local anim = not Library.AnimOff
+		local overlay = Create("Frame", {
+			Name = "TopiCredit", Parent = gui, Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(0, 0, 0),
+			BackgroundTransparency = 1, BorderSizePixel = 0, Active = true, ZIndex = 300,
+		})
+		local card = Create("CanvasGroup", {
+			Parent = overlay, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+			Size = UDim2.fromOffset(320, 88), BackgroundColor3 = Color3.fromRGB(30, 30, 38), BackgroundTransparency = 0.12,
+			BorderSizePixel = 0, GroupTransparency = anim and 1 or 0,
+		}, { Corner(20), Stroke(white, 1, 0.65) })
+		local cscale = Create("UIScale", { Parent = card, Scale = anim and 0.7 or 1 })
+		-- vet sang nua tren
+		Create("Frame", {
+			Parent = card, Size = UDim2.new(1, 0, 0.5, 0), BackgroundColor3 = white, BackgroundTransparency = 0.9, BorderSizePixel = 0,
+		}, { Create("UIGradient", {
+			Rotation = 90, Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(1, 1) }),
+		}) })
+		-- logo tron + vong song
+		local ring = Create("Frame", {
+			Parent = card, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(52, 44),
+			Size = UDim2.fromOffset(56, 56), BackgroundTransparency = 1, BorderSizePixel = 0,
+		}, { Round(), Stroke(Theme.Accent, 2, 1) })
+		local logo = Create("ImageLabel", {
+			Parent = card, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(52, 44),
+			Size = UDim2.fromOffset(52, 52), BackgroundTransparency = 1, Image = logoImage or "", ZIndex = 2,
+		}, { Round(), Stroke(Theme.Accent, 1.5, 0.3) })
+		local lscale = Create("UIScale", { Parent = logo, Scale = anim and 0 or 1 })
+		local t1 = Create("TextLabel", {
+			Parent = card, Position = UDim2.fromOffset(94, 20), Size = UDim2.new(1, -106, 0, 18), BackgroundTransparency = 1,
+			Text = l1, TextSize = 13, FontFace = GetFont(Enum.FontWeight.Regular), TextColor3 = Theme.Text, TextTransparency = 0.25,
+			TextXAlignment = Enum.TextXAlignment.Left, TextWrapped = false, MaxVisibleGraphemes = anim and 0 or -1,
+		})
+		local t2 = Create("TextLabel", {
+			Parent = card, Position = UDim2.fromOffset(94, 40), Size = UDim2.new(1, -106, 0, 26), BackgroundTransparency = 1,
+			Text = string.format('<font color="#%s"><b>%s</b></font> <font transparency="0.4">%s</font>', Theme.Accent:ToHex(), l2, l3),
+			RichText = true, TextSize = 19, FontFace = GetFont(Enum.FontWeight.SemiBold), TextColor3 = Theme.Text,
+			TextXAlignment = Enum.TextXAlignment.Left, TextWrapped = false, MaxVisibleGraphemes = anim and 0 or -1,
+		})
+		-- tia sang quet ngang qua the
+		local shine = Create("Frame", {
+			Parent = card, Position = UDim2.fromOffset(-90, 0), Size = UDim2.fromOffset(70, 88), BackgroundColor3 = white,
+			BackgroundTransparency = 0.8, BorderSizePixel = 0, Rotation = 0, ZIndex = 5,
+		}, { Create("UIGradient", {
+			Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(0.5, 0), NumberSequenceKeypoint.new(1, 1) }),
+		}) })
+
+		if not anim then
+			overlay.BackgroundTransparency = 0.6
+			task.wait(1.4)
+		else
+			TweenS(overlay, 0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { BackgroundTransparency = 0.6 })
+			TweenS(card, 0.45, Enum.EasingStyle.Quint, Enum.EasingDirection.Out, { GroupTransparency = 0 })
+			TweenS(cscale, 0.55, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 1 })
+			task.wait(0.25)
+			TweenS(lscale, 0.5, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 1 })
+			TweenS(ring, 0.8, Enum.EasingStyle.Quint, Enum.EasingDirection.Out, { Size = UDim2.fromOffset(84, 84) })
+			TweenS(ring:FindFirstChildOfClass("UIStroke"), 0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { Transparency = 0.2 })
+			task.delay(0.15, function()
+				if ring.Parent then
+					TweenS(ring:FindFirstChildOfClass("UIStroke"), 0.65, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { Transparency = 1 })
+				end
+			end)
+			task.wait(0.2)
+			-- danh may tung chu
+			local n1 = utf8.len(l1) or #l1
+			for i = 1, n1 do
+				if not t1.Parent then break end
+				t1.MaxVisibleGraphemes = i
+				task.wait(0.025)
+			end
+			local n2 = (utf8.len(l2) or #l2) + 1 + (utf8.len(l3) or #l3)
+			for i = 1, n2 do
+				if not t2.Parent then break end
+				t2.MaxVisibleGraphemes = i
+				task.wait(0.03)
+			end
+			TweenS(shine, 0.9, Enum.EasingStyle.Quad, Enum.EasingDirection.InOut, { Position = UDim2.fromOffset(340, 0) })
+			task.wait(1.1)
+			-- thoat: the nho lai + mo dan
+			TweenS(cscale, 0.4, Enum.EasingStyle.Back, Enum.EasingDirection.In, { Scale = 0.8 })
+			TweenS(card, 0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.In, { GroupTransparency = 1 })
+			TweenS(overlay, 0.4, Enum.EasingStyle.Quad, Enum.EasingDirection.In, { BackgroundTransparency = 1 })
+			task.wait(0.4)
+		end
+		SafeDestroy(overlay)
+	end)
+	if not ok then
+		pcall(function()
+			local o = gui:FindFirstChild("TopiCredit")
+			if o then SafeDestroy(o) end
+		end)
+	end
+	Finish()
+end
+
 function Library:CreateWindow(cfg)
 	cfg = cfg or {}
 	if Library:_TrapTriggered(cfg) then return Library:_ShowTrap() end
-	local Window = { Tabs = {}, TabCount = 0, Selected = nil, Minimized = false, Max = false }
+	local _c1, _c2, _c3, _ck = CreditDecode()
+	if not _c1 then return Library:_ShowTrap() end -- bang credit bi sua => khong tao UI
+	local Window = { Tabs = {}, TabCount = 0, Selected = nil, Minimized = false, Max = false, _ck = _ck }
 	local BASE_W, BASE_H = 580, 460 -- kich thuoc thiet ke goc cua UI (scale = 1)
 	local tabWidth = cfg.TabWidth or 160
 	local transparency = cfg.Transparency or 0.5
@@ -2015,29 +2934,122 @@ function Library:CreateWindow(cfg)
 	local uiScale = Create("UIScale", { Name = "TopiScale", Parent = Main, Scale = startScale })
 	Library._uiScale = startScale
 	Window._uiScale = uiScale
+	local BgGrad = Create("UIGradient", { Color = ColorSequence.new(Theme.GradientA, Theme.GradientB), Rotation = 90 })
 	local Bg = Create("Frame", {
 		Name = "Bg", Parent = Main, Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(1, 1, 1),
-		BackgroundTransparency = transparency, BorderSizePixel = 0, ZIndex = 0,
-	}, {
-		Create("UIGradient", { Color = ColorSequence.new(Theme.GradientA, Theme.GradientB), Rotation = 90 }),
-	})
-	Create("ImageLabel", {
+		BackgroundTransparency = transparency, BorderSizePixel = 0,
+	}, { BgGrad })
+	local Noise = Create("ImageLabel", {
 		Parent = Main, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Image = Library.NoiseId,
 		ImageTransparency = 0.92, ScaleType = Enum.ScaleType.Tile, TileSize = UDim2.fromOffset(128, 128), BorderSizePixel = 0,
 	})
-	local GlassLayer = Create("Frame", {
-		Name = "LiquidGlass", Parent = Main, Size = UDim2.fromScale(1, 1),
-		BackgroundColor3 = Color3.fromRGB(205, 220, 240), BackgroundTransparency = 0.9,
-		BorderSizePixel = 0, ZIndex = 1,
-	}, { Corner(8) })
-	Create("UIGradient", { Parent = GlassLayer, Rotation = 35,
-		Color = ColorSequence.new(Color3.fromRGB(245, 250, 255), Color3.fromRGB(125, 150, 185)),
-		Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.78), NumberSequenceKeypoint.new(1, 0.9) }) })
+	-- lop bong kinh phia tren (chi hien khi liquid glass bat)
+	local Sheen = Create("Frame", {
+		Name = "Sheen", Parent = Main, Size = UDim2.new(1, 0, 0.55, 0), BackgroundColor3 = Color3.new(1, 1, 1),
+		BackgroundTransparency = 0.88, BorderSizePixel = 0, Visible = false,
+	}, { Create("UIGradient", {
+		Rotation = 90, Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(1, 1) }),
+	}) })
+	-- vien kinh: sang o goc tren-trai, mo dan, sang nhe o goc duoi-phai
+	local MainStroke = Main:FindFirstChildOfClass("UIStroke")
+	local RimGrad = Create("UIGradient", {
+		Parent = MainStroke, Rotation = 45, Enabled = false, Color = LENS_COLORS,
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0.3), NumberSequenceKeypoint.new(0.35, 0.88),
+			NumberSequenceKeypoint.new(0.65, 0.88), NumberSequenceKeypoint.new(1, 0.45),
+		}),
+	})
 	Window.Main = Main
 	Window.Bg = Bg
-	Window.GlassLayer = GlassLayer
 	Window._corner = MainCorner
 	Window._transparency = transparency
+
+	-- Ap dung kieu dang theo cap do hoa: Off = giao dien goc (khong kinh), Low/Medium/High = liquid glass
+	local rimTween
+	function Window:_ApplyGlass()
+		local t = Library.TierId
+		if rimTween then
+			pcall(function() rimTween:Cancel() end)
+			rimTween = nil
+		end
+		if t == 0 then
+			Bg.BackgroundTransparency = Window._transparency
+			BgGrad.Color = ColorSequence.new(Theme.GradientA, Theme.GradientB)
+			Noise.ImageTransparency = 0.92
+			Sheen.Visible = false
+			RimGrad.Enabled = false
+			MainStroke.Color = Theme.AcrylicBorder
+			MainStroke.Transparency = 0.5
+			MainStroke.Thickness = 1
+		else
+			local p = Library.GlassParams[t]
+			Bg.BackgroundTransparency = math.clamp(p.bgT + (Window._transparency - 0.5), 0.2, 0.92)
+			BgGrad.Color = ColorSequence.new(Color3.fromRGB(74, 76, 90), Color3.fromRGB(26, 26, 32))
+			Noise.ImageTransparency = p.noiseT
+			Sheen.BackgroundTransparency = p.sheenT
+			Sheen.Visible = false -- Da tat bong kinh trang phia tren cua so (theo yeu cau)
+			RimGrad.Enabled = true
+			RimGrad.Rotation = 45
+			MainStroke.Color = Color3.new(1, 1, 1)
+			MainStroke.Transparency = p.rimT * 0.4
+			MainStroke.Thickness = 1.5
+			if t == 3 then -- High: vien kinh anh len cham
+				rimTween = TweenService:Create(RimGrad, TweenInfo.new(14, Enum.EasingStyle.Linear, Enum.EasingDirection.InOut, -1), { Rotation = 405 })
+				rimTween:Play()
+			end
+		end
+	end
+	table.insert(Library._Appliers, function() Window:_ApplyGlass() end)
+	Window:_ApplyGlass()
+
+	-- blur that phia sau cua so (Medium tro len)
+	Window._glass = Library:_GlassRegister(Main, {
+		Radius = function() return MainCorner.CornerRadius.Offset * uiScale.Scale end,
+		Alpha = function() return 1 - Main.GroupTransparency end,
+	})
+
+	-- Khi tuong tac (cham / keo trong UI): vien UI sang len va BOP MEO vat the phia sau (4 dai kinh doc theo vien)
+	Window._interact = false
+	local touching = false
+	local function BorderSet(on)
+		local t = Library.TierId
+		if t == 0 then return end
+		local p = Library.GlassParams[t]
+		Tween(MainStroke, 0.2, { Thickness = on and 2.4 or 1.5, Transparency = on and p.rimT * 0.15 or p.rimT * 0.4 })
+	end
+	Window._lens = Library:_LensRegister(Main, {
+		Alpha = function() return 1 - Main.GroupTransparency end,
+		On = function() return Window._interact end,
+		Rects = function(ap, as)
+			local t = math.min(16 * uiScale.Scale, as.X / 4, as.Y / 4)
+			return {
+				{ ap.X, ap.Y, as.X, t },
+				{ ap.X, ap.Y + as.Y - t, as.X, t },
+				{ ap.X, ap.Y + t, t, as.Y - 2 * t },
+				{ ap.X + as.X - t, ap.Y + t, t, as.Y - 2 * t },
+			}
+		end,
+	})
+	Connect(UIS.InputBegan, function(i)
+		if not IsPress(i) or not Main.Visible then return end
+		local p = PointerGui(i)
+		local ap, as = Main.AbsolutePosition, Main.AbsoluteSize
+		if p.X >= ap.X and p.X <= ap.X + as.X and p.Y >= ap.Y and p.Y <= ap.Y + as.Y then
+			touching = true
+			Window._interact = true
+			BorderSet(true)
+		end
+	end)
+	Connect(UIS.InputEnded, function(i)
+		if not touching or not IsPress(i) then return end
+		touching = false
+		Delay(0.3, function()
+			if not touching then
+				Window._interact = false
+				BorderSet(false)
+			end
+		end)
+	end)
 
 	----------------------------------------------------------------
 	-- Title bar (tieu de + phu de xep doc nhu anh)
@@ -2083,7 +3095,9 @@ function Library:CreateWindow(cfg)
 		Connect(b.MouseLeave, function() Tween(b, 0.1, { BackgroundTransparency = base }) end)
 		return b
 	end
-	local searchBtn = ControlButton(0, true)
+	-- nut tim kiem: cung kieu + animation voi cac nut kinh (giu = phong to + thau kinh, nha = bung ve + tia sang)
+	local searchBtn = LiquidBox(controls, 30, 30, "", 0)
+	searchBtn.LayoutOrder = 0
 	local minBtn, maxBtn, closeBtn = ControlButton(1), ControlButton(2), ControlButton(3)
 
 	DrawSearch(searchBtn, Theme.Text)
@@ -2098,16 +3112,48 @@ function Library:CreateWindow(cfg)
 	DrawX(closeBtn, 14, Theme.Text)
 
 	-- Search box (mo ra khi bam nut kinh lup)
+	local sWhite = Color3.new(1, 1, 1)
 	local searchBox = Create("Frame", {
 		Parent = TitleBar, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -166, 0.5, 0),
-		Size = UDim2.fromOffset(0, 28), BackgroundColor3 = Theme.Input, BackgroundTransparency = 0.9,
+		Size = UDim2.fromOffset(0, 30), BackgroundColor3 = sWhite, BackgroundTransparency = 0.9,
 		BorderSizePixel = 0, ClipsDescendants = true, Visible = false,
-	}, { Corner(14), Stroke(Theme.InElementBorder, 1, 0.5) })
-	local searchTB = Create("TextBox", {
-		Parent = searchBox, Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -24, 1, 0), BackgroundTransparency = 1,
-		ClearTextOnFocus = false, Text = "", PlaceholderText = "Search...", PlaceholderColor3 = Color3.fromRGB(140, 140, 140),
-		TextColor3 = Theme.Text, TextSize = 12, FontFace = GetFont(), TextXAlignment = Enum.TextXAlignment.Left,
+	}, { Round(), Stroke(sWhite, 1, 0.8) })
+	local searchStroke = searchBox:FindFirstChildOfClass("UIStroke")
+	local searchScale = Create("UIScale", { Parent = searchBox, Scale = 1 })
+	local searchFX = LensFX(searchBox, UDim.new(1, 0))
+	-- kinh lup nho ben trai o tim kiem
+	local sIcon = Create("Frame", {
+		Parent = searchBox, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(16, 15),
+		Size = UDim2.fromOffset(16, 16), BackgroundTransparency = 1,
 	})
+	Create("Frame", {
+		Parent = sIcon, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, -1.5, 0.5, -1.5),
+		Size = UDim2.fromOffset(8, 8), BackgroundTransparency = 1, BorderSizePixel = 0,
+	}, { Round(), Stroke(Theme.Text, 1.2, 0.35) })
+	Create("Frame", {
+		Parent = sIcon, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 3.5, 0.5, 3.5),
+		Size = UDim2.fromOffset(5, 1.2), Rotation = 45, BackgroundColor3 = Theme.Text, BackgroundTransparency = 0.35,
+		BorderSizePixel = 0,
+	})
+	local searchTB = Create("TextBox", {
+		Parent = searchBox, Position = UDim2.fromOffset(32, 0), Size = UDim2.new(1, -44, 1, 0), BackgroundTransparency = 1,
+		ClearTextOnFocus = false, Text = "", PlaceholderText = "Search...", PlaceholderColor3 = Color3.fromRGB(170, 170, 182),
+		TextColor3 = Theme.Text, TextSize = 12, FontFace = GetFont(), TextXAlignment = Enum.TextXAlignment.Left,
+		ClipsDescendants = true,
+	})
+	-- focus: nen sang + vien day + nay nhe (giong o Input)
+	Connect(searchTB.Focused, function()
+		Tween(searchBox, 0.2, { BackgroundTransparency = 0.82 })
+		Tween(searchStroke, 0.2, { Transparency = 0.35, Thickness = 1.5 })
+		TweenS(searchScale, 0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 1.04 })
+		searchFX:Set(0.7)
+	end)
+	Connect(searchTB.FocusLost, function()
+		Tween(searchBox, 0.2, { BackgroundTransparency = 0.9 })
+		Tween(searchStroke, 0.2, { Transparency = 0.8, Thickness = 1 })
+		TweenS(searchScale, 0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out, { Scale = 1 })
+		searchFX:Set(0)
+	end)
 	-- Tim kiem xuyen tab: nhac cac element khop ra trang "ket qua", xoa o tim kiem thi tra ve dung cho cu
 	local ResultsPage, EmptyLbl, TabDisplayRef = nil, nil, nil
 	local ResultsHeaders = {}
@@ -2178,12 +3224,12 @@ function Library:CreateWindow(cfg)
 		searchOpen = not searchOpen
 		if searchOpen then
 			searchBox.Visible = true
-			TweenS(searchBox, 0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Size = UDim2.fromOffset(170, 28) })
+			TweenS(searchBox, 0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Size = UDim2.fromOffset(190, 30) })
 			task.delay(0.15, function() if searchOpen then searchTB:CaptureFocus() end end)
 		else
 			searchTB.Text = ""
 			ApplySearch("")
-			local tw = TweenS(searchBox, 0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.In, { Size = UDim2.fromOffset(0, 28) })
+			local tw = TweenS(searchBox, 0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.In, { Size = UDim2.fromOffset(0, 30) })
 			tw.Completed:Connect(function()
 				if not searchOpen then searchBox.Visible = false end
 			end)
@@ -2246,11 +3292,12 @@ function Library:CreateWindow(cfg)
 	-- Sidebar: tabs
 	----------------------------------------------------------------
 	local TabArea = Create("Frame", {
-		Parent = Main, Position = UDim2.fromOffset(12, TITLE_H + 12), Size = UDim2.new(0, tabWidth, 1, -(TITLE_H + 24)),
+		Parent = Main, Position = UDim2.fromOffset(12 - 8, TITLE_H + 12 - 14), Size = UDim2.new(0, tabWidth + 16, 1, -(TITLE_H + 24) + 28),
 		BackgroundTransparency = 1, ClipsDescendants = true,
 	})
+	-- TabArea rong hon vung tab (le 8 ngang / 14 doc) de vung kinh chon tab luc gian ra khong bi cat o mep
 	local TabScroll = Create("ScrollingFrame", {
-		Parent = TabArea, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0,
+		Parent = TabArea, Position = UDim2.fromOffset(8, 14), Size = UDim2.new(1, -16, 1, -28), BackgroundTransparency = 1, BorderSizePixel = 0,
 		ScrollBarThickness = 0, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
 	}, {
 		Create("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }),
@@ -2259,38 +3306,189 @@ function Library:CreateWindow(cfg)
 			PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 2),
 		}),
 	})
+	-- Selector: Off (do hoa thap nhat) = thanh xanh doc goc; Low/Medium/High = VUNG KINH MO chay toi tab da chon
+	-- (khi chay gian ra thanh kinh long + sang vien, toi noi thi thu ve nay nhe, nhu thanh cong cu iOS)
 	local Selector = Create("Frame", {
-		Parent = TabArea, Position = UDim2.fromOffset(6, 11), Size = UDim2.new(1, -8, 0, 34),
-		BackgroundColor3 = Color3.fromRGB(210, 225, 245), BackgroundTransparency = 0.84, BorderSizePixel = 0, ZIndex = 1,
-	}, { Corner(9), Stroke(Color3.fromRGB(225, 240, 255), 1, 0.62) })
-	Create("UIGradient", { Parent = Selector, Rotation = 0, Color = ColorSequence.new(Color3.fromRGB(235, 245, 255), Color3.fromRGB(125, 165, 205)), Transparency = NumberSequence.new(0.58) })
+		Parent = TabArea, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromOffset(0, 19), Size = UDim2.fromOffset(3, 16),
+		BackgroundColor3 = Theme.Accent, BorderSizePixel = 0, ZIndex = 2,
+	}, { Corner(2) })
+	local SelCorner = Selector:FindFirstChildOfClass("UICorner")
+	local SelStroke = Stroke(Color3.new(1, 1, 1), 1, 1)
+	SelStroke.Parent = Selector
+	local SelGrad = Create("UIGradient", {
+		Parent = Selector, Enabled = false,
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0.45), NumberSequenceKeypoint.new(0.5, 0), NumberSequenceKeypoint.new(1, 0.45),
+		}),
+	})
+	local SelFX = LensFX(Selector, UDim.new(0, 12))
+	local selTween, selSize, selBusy
+	local selToken = 0
+	local lastSel
+	local selLens = false         -- kinh dang bay / duoc giu: bop meo the gioi phia sau
+	local drag = { on = false }
+	local function GlassSel() return Library.TierId >= 1 end
+	Library:_LensRegister(Selector, { On = function() return selLens end })
 
 	-- Selector nam ngoai TabScroll nen lay vi tri THAT cua nut tab (AbsolutePosition),
 	-- chia cho UIScale. Dung duoc khi cuon, doi scale, tab cao khac nhau, keo cua so.
-	local selTween
-	local function SelectorY(i)
+	local function SelectorGoal(i)
 		local t = Window.Tabs[i]
-		if not t or not t.Button or not t.Button.Parent then return 11 end
+		if not t or not t.Button or not t.Button.Parent then return UDim2.fromOffset(0, 19), nil end
 		local sc = uiScale.Scale
 		if sc <= 0 then sc = 1 end
-		local top = (t.Button.AbsolutePosition.Y - TabArea.AbsolutePosition.Y) / sc
-		return top
+		local ap = t.Button.AbsolutePosition - TabArea.AbsolutePosition
+		local as = t.Button.AbsoluteSize
+		local cx, cy, w, h = (ap.X + as.X / 2) / sc, (ap.Y + as.Y / 2) / sc, as.X / sc, as.Y / sc
+		if GlassSel() then
+			return UDim2.fromOffset(cx, cy), UDim2.fromOffset(w, h)
+		end
+		return UDim2.fromOffset(0, cy), UDim2.fromOffset(3, 16)
 	end
-	-- Moi frame: neu khong dang tween thi bam sat tab da chon (bat ca cuon touch/quan tinh,
-	-- layout doi, tab moi them). Dang tween thi de tween chay.
-	local lastSelY
+
+	-- tab gan nhat voi toa do y (don vi UIScale, trong TabArea)
+	local function TabAtY(y)
+		local best, bd
+		for i in pairs(Window.Tabs) do
+			local pos = SelectorGoal(i)
+			local d = math.abs(pos.Y.Offset - y)
+			if not bd or d < bd then best, bd = i, d end
+		end
+		return best
+	end
+	-- chu cua tab dang nam duoi kinh duoc phong to (nhu thau kinh)
+	local function Magnify(idx)
+		for i, t in pairs(Window.Tabs) do
+			if t.LabelScale then
+				TweenS(t.LabelScale, 0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = (i == idx) and 1.14 or 1 })
+			end
+		end
+	end
+
+	local function ApplySelectorLook()
+		local g = GlassSel()
+		if g then
+			Selector.AnchorPoint = Vector2.new(0.5, 0.5)
+			Selector.BackgroundColor3 = Color3.new(1, 1, 1)
+			Selector.BackgroundTransparency = 0.8
+			SelCorner.CornerRadius = UDim.new(0, 12)
+			SelStroke.Transparency = 0.72
+			SelStroke.Thickness = 1
+			SelGrad.Enabled = true
+		else
+			Selector.AnchorPoint = Vector2.new(0, 0.5)
+			Selector.BackgroundColor3 = Theme.Accent
+			Selector.BackgroundTransparency = 0
+			SelCorner.CornerRadius = UDim.new(0, 2)
+			SelStroke.Transparency = 1
+			SelGrad.Enabled = false
+		end
+		Selector.Active = g
+		SelFX:Set(0, true)
+		selLens = false
+		drag.on = false
+		if selTween then selTween:Cancel() selTween = nil end
+		if selSize then selSize:Cancel() selSize = nil end
+		selToken += 1
+		selBusy = false
+		lastSel = nil
+		local cur = Window.Selected and Window.Tabs[Window.Selected]
+		if cur then
+			-- kinh da la "nen" cua tab chon, nen nut tab khong can nen rieng
+			cur.Button.BackgroundTransparency = g and 1 or 0.89
+			cur.Stroke.Transparency = g and 1 or 0.5
+			local pos, size = SelectorGoal(Window.Selected)
+			Selector.Position = pos
+			if size then Selector.Size = size end
+		else
+			Selector.Size = g and UDim2.fromOffset(100, 34) or UDim2.fromOffset(3, 16)
+		end
+	end
+	table.insert(Library._Appliers, ApplySelectorLook)
+
+	-- Moi frame: neu khong dang tween / keo thi bam sat tab da chon (bat ca cuon touch/quan tinh,
+	-- layout doi, tab moi them).
 	Connect(RunService.RenderStepped, function()
 		if not Window.Selected then return end
-		if selTween and selTween.PlaybackState == Enum.PlaybackState.Playing then
-			lastSelY = nil
+		if selBusy then
+			lastSel = nil
 			return
 		end
-		local y = SelectorY(Window.Selected)
-		if y ~= lastSelY then
-			lastSelY = y
-			Selector.Position = UDim2.fromOffset(6, y)
+		local pos, size = SelectorGoal(Window.Selected)
+		local key = tostring(pos) .. (size and tostring(size) or "")
+		if key ~= lastSel then
+			lastSel = key
+			Selector.Position = pos
+			if size then Selector.Size = size end
 		end
 	end)
+
+	-- GIU vung kinh dang dung o tab roi KEO toi tab muon chon (tha ra o tab nao thi chon tab do)
+	local function EndDrag()
+		if not drag.on then return end
+		drag.on = false
+		Magnify(nil)
+		selLens = false
+		local idx = TabAtY(Selector.Position.Y.Offset)
+		if idx and idx ~= Window.Selected then
+			Window:SelectTab(idx)
+		elseif Window.Selected then
+			-- tha ve cho cu
+			selToken += 1
+			local my = selToken
+			selBusy = true
+			local pos, size = SelectorGoal(Window.Selected)
+			selTween = TweenS(Selector, 0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Position = pos })
+			if size then
+				selSize = TweenS(Selector, 0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out, {
+					Size = size, BackgroundTransparency = 0.8,
+				})
+			end
+			SelFX:Set(0)
+			Delay(0.4, function() if selToken == my and not drag.on then selBusy = false end end)
+		end
+	end
+	Connect(Selector.InputBegan, function(i)
+		if not GlassSel() or not Window.Selected or not IsPress(i) then return end
+		local _, size = SelectorGoal(Window.Selected)
+		if not size then return end
+		drag.on = true
+		drag.hover = Window.Selected
+		local py = (PointerGui(i).Y - TabArea.AbsolutePosition.Y) / uiScale.Scale
+		drag.off = py - Selector.Position.Y.Offset -- lech giua diem cham va tam kinh
+		selToken += 1
+		if selTween then selTween:Cancel() selTween = nil end
+		if selSize then selSize:Cancel() selSize = nil end
+		selBusy = true
+		selLens = true
+		selSize = TweenS(Selector, 0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out, {
+			Size = UDim2.fromOffset(size.X.Offset + 10, size.Y.Offset + 10), BackgroundTransparency = 0.88,
+		})
+		SelFX:Set(1)
+	end)
+	Connect(UIS.InputChanged, function(i)
+		if not drag.on then return end
+		if i.UserInputType ~= Enum.UserInputType.MouseMovement and i.UserInputType ~= Enum.UserInputType.Touch then return end
+		local py = (PointerGui(i).Y - TabArea.AbsolutePosition.Y) / uiScale.Scale - drag.off
+		local lo, hi
+		for idx in pairs(Window.Tabs) do
+			local y = SelectorGoal(idx).Y.Offset
+			lo = lo and math.min(lo, y) or y
+			hi = hi and math.max(hi, y) or y
+		end
+		if not lo then return end
+		py = math.clamp(py, lo, hi)
+		Selector.Position = UDim2.fromOffset(Selector.Position.X.Offset, py)
+		local idx = TabAtY(py)
+		if idx ~= drag.hover then
+			drag.hover = idx
+			Magnify(idx)
+		end
+	end)
+	Connect(UIS.InputEnded, function(i)
+		if drag.on and IsPress(i) then EndDrag() end
+	end)
+	ApplySelectorLook()
 
 	local TabDisplay = NewLabel(Main, "", 28, Enum.FontWeight.SemiBold, Theme.Text, 0, {
 		Position = UDim2.fromOffset(tabWidth + 28, TITLE_H + 12), Size = UDim2.new(1, -(tabWidth + 40), 0, 34),
@@ -2323,24 +3521,53 @@ function Library:CreateWindow(cfg)
 		self.Selected = i
 		for idx, t in pairs(self.Tabs) do
 			local sel = idx == i
-			Tween(t.Button, 0.15, { BackgroundTransparency = sel and 0.89 or 1 })
+			Tween(t.Button, 0.15, { BackgroundTransparency = sel and (GlassSel() and 1 or 0.89) or 1 })
 			Tween(t.Label, 0.15, { TextTransparency = sel and 0 or 0.4 })
-			Tween(t.Stroke, 0.15, { Transparency = sel and 0.5 or 1 })
+			Tween(t.Stroke, 0.15, { Transparency = sel and (GlassSel() and 1 or 0.5) or 1 })
 			if t.Icon then Tween(t.Icon, 0.15, { ImageTransparency = sel and 0 or 0.4 }) end
 			t.Page.Visible = sel and not self._searching
 		end
-		if selTween then selTween:Cancel() end
+		selToken += 1
+		local my = selToken
+		drag.on = false
+		if selTween then selTween:Cancel() selTween = nil end
+		if selSize then selSize:Cancel() selSize = nil end
+		selBusy = false
 		-- layout chua tinh xong (tab vua them) thi bo tween, vong lap RenderStepped se tu snap vao dung cho
 		if target.Button.AbsoluteSize.Y > 0 then
-			if Library.PerformanceMode then
-				Selector.Position = UDim2.fromOffset(6, SelectorY(i))
+			local pos, size = SelectorGoal(i)
+			if not GlassSel() or not size then
+				-- thanh xanh goc (do hoa thap nhat: Tween se gan thang, khong hoat anh)
+				selTween = TweenS(Selector, 0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Position = pos })
+				if not Library.AnimOff then
+					selBusy = true
+					Delay(0.35, function() if selToken == my then selBusy = false end end)
+				end
 			else
-				selTween = TweenS(Selector, 0.48, Enum.EasingStyle.Quint, Enum.EasingDirection.Out, { Position = UDim2.fromOffset(6, SelectorY(i)) })
+				selBusy = true
+				selLens = true
+				local dist = math.abs(pos.Y.Offset - Selector.Position.Y.Offset)
+				local stretch = math.clamp(dist * 0.4, 6, 24)
+				selTween = TweenS(Selector, 0.34, Enum.EasingStyle.Quint, Enum.EasingDirection.Out, { Position = pos })
+				-- giai doan 1: vung kinh gian ra thanh kinh long + sang vien luc dang chay
+				selSize = TweenS(Selector, 0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, {
+					Size = UDim2.fromOffset(size.X.Offset + 4, size.Y.Offset + stretch), BackgroundTransparency = 0.9,
+				})
+				SelFX:Set(1)
+				-- giai doan 2: toi noi thi thu ve vung kinh nghi, nay nhe
+				Delay(0.14, function()
+					if selToken ~= my then return end
+					local _, rs = SelectorGoal(i)
+					selSize = TweenS(Selector, 0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out, {
+						Size = rs or size, BackgroundTransparency = 0.8,
+					})
+					SelFX:Set(0)
+				end)
+				Delay(0.55, function() if selToken == my then selBusy = false selLens = false end end)
 			end
-		else
-			selTween = nil
 		end
-		if not self._searching then TabDisplay.Text = target.Title end
+
+if not self._searching then TabDisplay.Text = target.Title end
 		TabDisplay.TextTransparency = 1
 		Tween(TabDisplay, 0.3, { TextTransparency = 0 })
 		target.Page.Position = UDim2.fromOffset(0, 14)
@@ -2348,13 +3575,14 @@ function Library:CreateWindow(cfg)
 	end
 
 	function Window:AddTab(tcfg)
+		if self._ck ~= CR_H then error("TopiUI: integrity check failed", 0) end
 		tcfg = tcfg or {}
 		self.TabCount += 1
 		local index = self.TabCount
 		local tab = { Title = tcfg.Title or "Tab", Index = index }
 		tab.Button = Create("TextButton", {
 			Parent = TabScroll, Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = Color3.new(1, 1, 1),
-			BackgroundTransparency = 1, Text = "", AutoButtonColor = false, LayoutOrder = index, BorderSizePixel = 0, ZIndex = 2,
+			BackgroundTransparency = 1, Text = "", AutoButtonColor = false, LayoutOrder = index, BorderSizePixel = 0,
 		}, { Corner(6) })
 		tab.Stroke = Stroke(Theme.ElementBorder, 1, 1)
 		tab.Stroke.Parent = tab.Button
@@ -2370,7 +3598,7 @@ function Library:CreateWindow(cfg)
 			offset = 38
 		end
 		tab.Label = NewLabel(tab.Button, tab.Title, 12, Enum.FontWeight.Medium, Theme.Text, 0.4, {
-			Position = UDim2.fromOffset(offset, 0), Size = UDim2.new(1, -(offset + 6), 1, 0),
+			AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, offset, 0.5, 0), Size = UDim2.new(1, -(offset + 6), 1, 0),
 			AutomaticSize = Enum.AutomaticSize.None, TextWrapped = false,
 		})
 		Connect(tab.Button.MouseEnter, function()
@@ -2379,7 +3607,19 @@ function Library:CreateWindow(cfg)
 		Connect(tab.Button.MouseLeave, function()
 			if Window.Selected ~= index then Tween(tab.Button, 0.1, { BackgroundTransparency = 1 }) end
 		end)
+		tab.LabelScale = Create("UIScale", { Parent = tab.Label, Scale = 1 })
+		Connect(tab.Button.MouseButton1Down, function()
+			if GlassSel() then
+				TweenS(tab.LabelScale, 0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 1.14 })
+			end
+		end)
+		Connect(tab.Button.MouseLeave, function()
+			if not drag.on then
+				TweenS(tab.LabelScale, 0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 1 })
+			end
+		end)
 		Connect(tab.Button.MouseButton1Click, function()
+			TweenS(tab.LabelScale, 0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Scale = 1 })
 			-- dang tim kiem thi bam tab = thoat ket qua, mo tab do
 			if Window._searching then searchTB.Text = "" end
 			Window:SelectTab(index)
@@ -2426,44 +3666,8 @@ function Library:CreateWindow(cfg)
 
 	function Window:SetTransparency(n)
 		Window._transparency = n
-		Bg.BackgroundTransparency = (Library.GraphicsLevel or 10) > 1 and math.max(n, 0.72) or n
+		Window:_ApplyGlass()
 	end
-
-	local Lighting = game:GetService("Lighting")
-	local glassBlur
-	pcall(function()
-		glassBlur = Lighting:FindFirstChild("TopiLiquidGlassBlur")
-		if not glassBlur then
-			glassBlur = Instance.new("BlurEffect")
-			glassBlur.Name = "TopiLiquidGlassBlur"
-			glassBlur.Size = 8
-			glassBlur.Enabled = false
-			glassBlur.Parent = Lighting
-		end
-	end)
-	local function ApplyGraphicsMode()
-		local level = ReadGraphicsLevel()
-		Library.GraphicsLevel = level
-		Library.PerformanceMode = level <= 1
-		local glassEnabled = level > 1
-		GlassLayer.Visible = glassEnabled
-		Bg.BackgroundTransparency = glassEnabled and math.max(transparency, 0.72) or transparency
-		if glassBlur then
-			glassBlur.Size = math.clamp(4 + level * 0.65, 5, 10)
-			glassBlur.Enabled = glassEnabled and Main.Visible
-		end
-	end
-	Library._ApplyGraphicsMode = ApplyGraphicsMode
-	Window._glassBlur = glassBlur
-	ApplyGraphicsMode()
-	local lastQualityCheck = 0
-	Connect(RunService.Heartbeat, function()
-		if Library.Unloaded or os.clock() - lastQualityCheck < 1 then return end
-		lastQualityCheck = os.clock()
-		local level = ReadGraphicsLevel()
-		if level ~= Library.GraphicsLevel then ApplyGraphicsMode() end
-		if glassBlur then glassBlur.Enabled = level > 1 and Main.Visible end
-	end)
 
 	Window.MinimizeKey = minimizeKey
 
@@ -2528,7 +3732,6 @@ function Library:CreateWindow(cfg)
 			UpdateToggle(false)
 			flow:Hide()
 		end
-		if Window._glassBlur then Window._glassBlur.Enabled = (Library.GraphicsLevel or 10) > 1 and v end
 		if v == false and self._hinted ~= true then
 			self._hinted = true
 			Library:Notify({
@@ -2545,8 +3748,8 @@ function Library:CreateWindow(cfg)
 
 	-- HIEU UNG THOAT: UI thu nho ve tam, toggle bi keo ve tam, roi "pum" no tung ra tu tam, mo dan, xoa UI
 	function Window:PlayExit(onDone)
-		if Library.PerformanceMode then
-			if onDone then onDone() end
+		if Library.AnimOff then
+			if onDone then task.defer(onDone) end
 			return
 		end
 		local finished = false
@@ -2588,8 +3791,8 @@ function Library:CreateWindow(cfg)
 			if winShown then
 				local info = TweenInfo.new(T1, Enum.EasingStyle.Back, Enum.EasingDirection.In)
 				local sc = uiScale.Scale
-				TweenService:Create(Main, info, { Size = UDim2.fromOffset(56 / sc, 56 / sc) }):Play()
-				TweenService:Create(self._corner, info, { CornerRadius = UDim.new(0, 28 / sc) }):Play()
+				NewTween(Main, info, { Size = UDim2.fromOffset(56 / sc, 56 / sc) }):Play()
+				NewTween(self._corner, info, { CornerRadius = UDim.new(0, 28 / sc) }):Play()
 			end
 			TweenS(toggle, T1, Enum.EasingStyle.Quart, Enum.EasingDirection.InOut, {
 				Position = UDim2.fromOffset(center.X, center.Y),
@@ -2601,7 +3804,7 @@ function Library:CreateWindow(cfg)
 				if not Main.Parent then return Done() end
 
 				-- UI + toggle mo dan
-				TweenService:Create(Main, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				NewTween(Main, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
 					GroupTransparency = 1,
 				}):Play()
 				TweenS(toggleScale, 0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { Scale = 1.6 })
@@ -2622,6 +3825,7 @@ function Library:CreateWindow(cfg)
 					return props
 				end
 
+				if Library.FX then
 				-- tia sang
 				local flash = Create("Frame", At({
 					Size = UDim2.fromOffset(24, 24), BackgroundColor3 = Color3.new(1, 1, 1),
@@ -2695,8 +3899,9 @@ function Library:CreateWindow(cfg)
 					task.delay(t + 0.1, function() SafeDestroy(sh) end)
 				end
 
+				end
 				-- cho hieu ung tan het roi moi xoa UI
-				task.delay(0.9, Done)
+				task.delay(Library.FX and 0.9 or 0.3, Done)
 			end)
 		end)
 		if not ok then Done() end
@@ -2709,10 +3914,11 @@ function Library:CreateWindow(cfg)
 			self.Max = false
 			local info = TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 			if self._maxTween then self._maxTween:Cancel() end
-			self._maxTween = TweenS(Main, 0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out, {
+			self._maxTween = NewTween(Main, info, {
 				Size = self._savedSize,
 				Position = self._savedPos,
 			})
+			self._maxTween:Play()
 			for _, c in ipairs(maxIconInner:GetChildren()) do SafeDestroy(c) end
 			DrawMaximize(maxIconInner, 10, Theme.Text)
 		else
@@ -2721,10 +3927,11 @@ function Library:CreateWindow(cfg)
 			self._savedPos = Main.Position
 			local info = TweenInfo.new(0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 			if self._maxTween then self._maxTween:Cancel() end
-			self._maxTween = TweenS(Main, 0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.Out, {
+			self._maxTween = NewTween(Main, info, {
 				Size = UDim2.new(1 / uiScale.Scale, -16 / uiScale.Scale, 1 / uiScale.Scale, -16 / uiScale.Scale),
 				Position = UDim2.fromScale(0.5, 0.5),
 			})
+			self._maxTween:Play()
 			for _, c in ipairs(maxIconInner:GetChildren()) do SafeDestroy(c) end
 			DrawRestore(maxIconInner, 8, Theme.Text)
 		end
@@ -2749,7 +3956,7 @@ function Library:CreateWindow(cfg)
 		local yoff = math.clamp(pointer.Y - fromPos.Y, 0, TITLE_H)
 
 		if self._shrinkConn then self._shrinkConn:Disconnect() end
-		local t0, DUR = os.clock(), 0.2
+		local t0, DUR = os.clock(), (Library.AnimOff and 0.0001 or 0.2)
 		local conn
 		conn = RunService.Heartbeat:Connect(function()
 			if Library.Unloaded or not Main.Parent then
@@ -2892,22 +4099,25 @@ function Library:CreateWindow(cfg)
 
 	----------------------------------------------------------------
 	-- INTRO: UI tu an luc bat, toggle hien ra o tam UI roi bay ve pos cua no
-	-- cfg.AutoHide = false de tat (UI hien san nhu cu)
+	-- cfg.AutoHide mac dinh = true (UI tu an luc chay); dat AutoHide = false de UI hien san
 	----------------------------------------------------------------
 	local autoHide = cfg.AutoHide ~= false
+	-- luon an UI + nut luc dau: man hinh credit chay truoc, xong moi hien UI (hoac chay intro neu AutoHide)
+	Main.Visible = false
+	toggle.Visible = false
+	flow.Locked = true -- khoa Minimize/SetVisible trong luc credit / intro chay
 	if autoHide then
 		Window.Minimized = true
-		Main.Visible = false
-		toggle.Visible = false
-		flow.Locked = true -- khoa Minimize/SetVisible trong luc intro chay
 	end
 
 	function Window:PlayIntro()
 		if not autoHide or self._introPlayed then return end
 		self._introPlayed = true
-		if Library.PerformanceMode then
-			Main.Visible = false
+		if Library.AnimOff then
+			pcall(function() toggle.Interactable = true end)
 			toggle.Visible = true
+			toggleScale.Scale = 1
+			UpdateToggle(false)
 			flow.Locked = false
 			return
 		end
@@ -2985,9 +4195,23 @@ function Library:CreateWindow(cfg)
 		end)
 	end
 
-	if autoHide then
-		task.defer(function() Window:PlayIntro() end)
-	end
+	task.defer(function()
+		PlayCredit(gui, TOGGLE_IMAGE, function()
+			if Library.Unloaded or Library._exiting or not Main.Parent then
+				flow.Locked = false
+				return
+			end
+			if autoHide then
+				Window:PlayIntro()
+			else
+				Main.GroupTransparency = 1
+				Main.Visible = true
+				toggle.Visible = true
+				Tween(Main, 0.4, { GroupTransparency = 0 })
+				flow.Locked = false
+			end
+		end)
+	end)
 
 	table.insert(Library, Window)
 	return Window
@@ -3013,13 +4237,9 @@ function Library:_FinalUnload()
 	if SavePending then self:SaveConfig() end
 	self._exiting = false
 	self.Unloaded = true
-	pcall(function()
-		local lighting = game:GetService("Lighting")
-		local blur = lighting:FindFirstChild("TopiLiquidGlassBlur")
-		if blur then blur:Destroy() end
-	end)
 	for _, c in ipairs(Connections) do pcall(function() c:Disconnect() end) end
 	table.clear(Registry)
+	if Library._GlassDestroy then pcall(Library._GlassDestroy) end
 	if Gui then SafeDestroy(Gui) end
 	for i = #self, 1, -1 do
 		self[i] = nil
