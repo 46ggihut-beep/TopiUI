@@ -609,15 +609,16 @@ function Library:_GlassRegister(gui, opts)
 end
 
 function Library:_GlassUnregister(it)
-	for i, x in ipairs(Glass.List) do
+	if type(it) ~= "table" then return end
+	for i, x in ipairs(Glass.List or {}) do
 		if x == it then
 			table.remove(Glass.List, i)
 			break
 		end
 	end
-	for _, pe in ipairs(it.Pool) do SafeDestroy(pe.Part) end
+	for _, pe in ipairs(it.Pool or {}) do SafeDestroy(pe.Part) end
 	it.Pool = {}
-	Glass.Refresh()
+	pcall(Glass.Refresh)
 end
 
 Library._GlassDestroy = function()
