@@ -4,29 +4,6 @@ local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 
--- FIX "lacking capability Plugin": khoi phuc quyen thread truoc moi callback
-local Safe
-do
-	local get = getthreadidentity or getidentity or get_thread_identity or getthreadcontext
-	local set = setthreadidentity or setidentity or set_thread_identity or setthreadcontext
-	local ok, id = pcall(function() return get() end)
-	if not ok or type(id) ~= "number" then id = 8 end
-	Safe = function(fn)
-		if type(fn) ~= "function" then return fn end -- giu nguyen coroutine
-		return function(...)
-			if set then pcall(set, id) end
-			return fn(...)
-		end
-	end
-end
-local function On(signal, fn) return signal:Connect(Safe(fn)) end
-local rtask = task
-local task = setmetatable({
-	spawn = function(f, ...) return rtask.spawn(Safe(f), ...) end,
-	defer = function(f, ...) return rtask.defer(Safe(f), ...) end,
-	delay = function(t, f, ...) return rtask.delay(t, Safe(f), ...) end,
-}, { __index = rtask })
-
 local Library = {
 	Options = {},
 	Unloaded = false,
@@ -41,7 +18,7 @@ local Library = {
 local Connections = {}
 local Registry = {} -- dung cho o tim kiem
 local function Connect(signal, fn)
-	local c = On(signal, fn)
+	local c = signal:Connect(fn)
 	table.insert(Connections, c)
 	return c
 end
@@ -611,7 +588,7 @@ function Glass.Refresh()
 	local want = Library.BlurOn and #Glass.List > 0 and not Library.Unloaded
 	if want and not Glass.Running then
 		Glass.Running = true
-		Glass.Conn = On(RunService.RenderStepped, function() pcall(GlassStep) end)
+		Glass.Conn = RunService.RenderStepped:Connect(function() pcall(GlassStep) end)
 	elseif not want and Glass.Running then
 		Glass.Running = false
 		if Glass.Conn then Glass.Conn:Disconnect() end
@@ -752,7 +729,7 @@ local function Droplet(from, to, delay, dur, size, onArrive, fadeOut)
 			local goal = { Position = UDim2.fromOffset(to.X, to.Y) }
 			if not fadeOut then goal.Size = UDim2.fromOffset(4, 4) end
 			local t = TweenS(d, dur, Enum.EasingStyle.Quad, Enum.EasingDirection.InOut, goal)
-			On(t.Completed, function()
+			t.Completed:Connect(function()
 				if fadeOut and d.Parent then
 					TweenS(d, 0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { BackgroundTransparency = 1 })
 					TweenS(st, 0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { Transparency = 1 })
@@ -893,7 +870,7 @@ function FlowAnim:Hide(onDone)
 		self:_Play(main, TweenInfo.new(dur * 0.85, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
 			GroupTransparency = 1,
 		})
-		On(t.Completed, function()
+		t.Completed:Connect(function()
 			if tok ~= self._tok then return end -- bi huy / bi de len
 			-- [VA 2] UI da bi Unload trong luc animation chay
 			if Library.Unloaded then
@@ -991,7 +968,7 @@ function FlowAnim:Show(onDone)
 		self:_Play(main, TweenInfo.new(dur * 0.6, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
 			GroupTransparency = 0,
 		})
-		On(t.Completed, function()
+		t.Completed:Connect(function()
 			if tok ~= self._tok then return end -- bi huy / bi de len
 			self._full = true
 			self.Playing = false
@@ -2035,7 +2012,7 @@ function Elements:AddSliderDropdown(idx, cfg)
 			end
 			TweenS(chev, 0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out, { Rotation = 0 })
 			local tw = TweenS(body, 0.5, Enum.EasingStyle.Quint, Enum.EasingDirection.Out, { Size = UDim2.new(1, 0, 0, 0) })
-			On(tw.Completed, function()
+			tw.Completed:Connect(function()
 				if token == my and not K.Opened then body.Visible = false end
 			end)
 		end
@@ -2161,13 +2138,13 @@ function Elements:AddDropdown(idx, cfg)
 			local tw = TweenS(h, 0.2, Enum.EasingStyle.Quint, Enum.EasingDirection.In, {
 				Size = UDim2.fromOffset(h.Size.X.Offset, 0), BackgroundTransparency = 1,
 			})
-			On(tw.Completed, Kill)
+			tw.Completed:Connect(Kill)
 		end
 	end
 	local function Open()
 		D.Opened = true
 		local function C(sig, fn)
-			local c = On(sig, fn)
+			local c = sig:Connect(fn)
 			table.insert(openConns, c)
 			return c
 		end
@@ -3254,7 +3231,7 @@ function Library:CreateWindow(cfg)
 			searchTB.Text = ""
 			ApplySearch("")
 			local tw = TweenS(searchBox, 0.25, Enum.EasingStyle.Quint, Enum.EasingDirection.In, { Size = UDim2.fromOffset(0, 30) })
-			On(tw.Completed, function()
+			tw.Completed:Connect(function()
 				if not searchOpen then searchBox.Visible = false end
 			end)
 		end
@@ -3982,7 +3959,7 @@ if not self._searching then TabDisplay.Text = target.Title end
 		if self._shrinkConn then self._shrinkConn:Disconnect() end
 		local t0, DUR = os.clock(), (Library.AnimOff and 0.0001 or 0.2)
 		local conn
-		conn = On(RunService.Heartbeat, function()
+		conn = RunService.Heartbeat:Connect(function()
 			if Library.Unloaded or not Main.Parent then
 				conn:Disconnect()
 				self._shrinkConn = nil
